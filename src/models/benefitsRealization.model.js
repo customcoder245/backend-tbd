@@ -386,7 +386,84 @@ const benefitsRealizationSchema = new Schema(
       }
     },
     programRollup: {
+      programTitle: {
+        type: String,
+        default: "Langara Collaboration Platform (LCP) Program"
+      },
+      programSubtitle: {
+        type: String,
+        default: "Turning technology investment into organizational value"
+      },
+      summaryLabel: { type: String, default: "Executive Benefits Summary" },
       reportingDate: { type: String, default: "November 27, 2026" },
+      executiveNarrative: {
+        type: String,
+        default:
+          "The LCP Program is beginning to translate digital investment into measurable organizational value through improved collaboration, stronger information management, better technology utilization, and operational efficiencies across new department sites."
+      },
+      investmentLabel: { type: String, default: "Investment to date" },
+      investmentValue: { type: String, default: "$612,433" },
+      investmentSubtext: {
+        type: String,
+        default: "FY27 actual spend against $1.49M baseline budget"
+      },
+      deliveryLabel: { type: String, default: "Delivery progress" },
+      deliveryValue: { type: String, default: "5 of 9" },
+      deliverySubtext: {
+        type: String,
+        default: "New sites in operation | Project 1 of 7"
+      },
+      forecastLabel: { type: String, default: "Forecast position" },
+      forecastValue: { type: String, default: "8%" },
+      forecastSubtext: {
+        type: String,
+        default: "Favorable variance to FY27 baseline budget"
+      },
+      realizationSectionTitle: {
+        type: String,
+        default: "LCP Program – Progress to Full Realization"
+      },
+      earlyEvidenceTitle: {
+        type: String,
+        default: "Early Evidence of Organizational Value"
+      },
+      earlyEvidence: {
+        type: [
+          {
+            title: { type: String, default: "" },
+            description: { type: String, default: "" }
+          }
+        ],
+        default: () => [
+          {
+            title: "Folders reduced 541 to 44 (-91.9%)",
+            description: "to simplify navigation and information access"
+          },
+          {
+            title: "Duplicate files reduced by 58.1%",
+            description: "to strengthen a single source of truth"
+          },
+          {
+            title: "Storage reduced by 15.1%",
+            description: "for more efficient use of digital resources"
+          },
+          {
+            title: "100% staff training completion",
+            description: "in the PRM pilot, indicating strong early adoption readiness"
+          }
+        ]
+      },
+      nextOpportunityTitle: { type: String, default: "Next Value Opportunity" },
+      nextOpportunityText: {
+        type: String,
+        default:
+          "Scale adoption across remaining departments, strengthen information governance, and validate productivity and financial benefits as the program matures."
+      },
+      footerNote: {
+        type: String,
+        default:
+          "Early operational evidence shown; realized financial savings not yet fully quantified."
+      },
       programManager: { type: String, default: "Seynabou Diack" },
       programSponsor: { type: String, default: "Justin Yau" },
       startDate: { type: String, default: "Apr 1, 2025" },

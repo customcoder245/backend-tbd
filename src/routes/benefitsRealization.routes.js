@@ -9,6 +9,7 @@ import {
   updateOutcomes,
   updateCheckpointsTracker,
   updateSurveyQuestions,
+  updateProgramRollup,
   exportBenefitsExcel,
   exportBenefitsPptx
 } from "../controllers/benefitsRealization.controller.js";
@@ -219,5 +220,6 @@ router.put("/governance-config", flexibleProtect, updateGovernanceConfig);
 router.put("/outcomes", flexibleProtect, updateOutcomes);
 router.put("/checkpoints-tracker", flexibleProtect, updateCheckpointsTracker);
 router.put("/surveys", flexibleProtect, updateSurveyQuestions);
+router.put("/program-rollup", flexibleProtect, updateProgramRollup);
 
 export default router;

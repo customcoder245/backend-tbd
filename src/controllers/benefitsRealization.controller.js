@@ -594,6 +594,110 @@ export const updateSurveyQuestions = async (req, res) => {
 };
 
 /**
+ * @desc    Update Editable Program Executive Summary Slide (Progress to Full Realization)
+ * @route   PUT /api/v1/benefits/program-rollup
+ * @access  Private (Admin / SuperAdmin)
+ */
+export const updateProgramRollup = async (req, res) => {
+  try {
+    const userRole = (req.user?.role || "").toLowerCase();
+    const isSuperAdmin = userRole === "superadmin";
+    if (!isSuperAdmin && userRole !== "admin") {
+      return res.status(403).json({ success: false, message: "Access denied." });
+    }
+
+    const { orgName, programRollup } = req.body;
+    if (!programRollup || typeof programRollup !== "object") {
+      return res
+        .status(400)
+        .json({ success: false, message: "programRollup object is required." });
+    }
+
+    const orgTarget = isSuperAdmin
+      ? orgName || req.user?.orgName || "Langara College"
+      : req.user?.orgName || "Langara College";
+
+    const record = await findBenefitsDoc(orgTarget, false, false);
+    if (!record) {
+      return res
+        .status(404)
+        .json({ success: false, message: `Record for '${orgTarget}' not found.` });
+    }
+
+    const existing = record.programRollup?.toObject
+      ? record.programRollup.toObject()
+      : record.programRollup || {};
+
+    const stringFields = [
+      "programTitle",
+      "programSubtitle",
+      "summaryLabel",
+      "reportingDate",
+      "executiveNarrative",
+      "investmentLabel",
+      "investmentValue",
+      "investmentSubtext",
+      "deliveryLabel",
+      "deliveryValue",
+      "deliverySubtext",
+      "forecastLabel",
+      "forecastValue",
+      "forecastSubtext",
+      "realizationSectionTitle",
+      "earlyEvidenceTitle",
+      "nextOpportunityTitle",
+      "nextOpportunityText",
+      "footerNote",
+      "programManager",
+      "programSponsor",
+      "startDate",
+      "endDate",
+      "projectProgress",
+      "newSitesInOperation"
+    ];
+
+    const updated = { ...existing };
+    stringFields.forEach((field) => {
+      if (typeof programRollup[field] === "string") {
+        updated[field] = programRollup[field];
+      }
+    });
+
+    if (programRollup.approxTeamsRemaining !== undefined) {
+      updated.approxTeamsRemaining = Number(programRollup.approxTeamsRemaining) || 0;
+    }
+
+    if (Array.isArray(programRollup.earlyEvidence)) {
+      updated.earlyEvidence = programRollup.earlyEvidence.slice(0, 4).map((ev) => ({
+        title: String(ev?.title || ""),
+        description: String(ev?.description || "")
+      }));
+    }
+
+    if (Array.isArray(programRollup.budget)) {
+      updated.budget = programRollup.budget;
+    }
+
+    record.programRollup = updated;
+    record.markModified("programRollup");
+    await record.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Program Executive Summary slide content saved.",
+      data: record
+    });
+  } catch (error) {
+    console.error("[PROGRAM ROLLUP UPDATE ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update Program Executive Summary",
+      error: error.message
+    });
+  }
+};
+
+/**
  * Helper: Apply uniform thin border to a cell
  */
 const applyCellBorder = (cell, color = "E2E8F0") => {
@@ -2306,26 +2410,160 @@ export const exportBenefitsPptx = async (req, res) => {
       const progBuffer = fs.readFileSync(progTemplatePath);
       const progZip = await JSZip.loadAsync(progBuffer);
 
-      // Slide 1 of Program Benefits Dashboard: Dynamic Reporting Date, Rollout Progress & Budget
+      // Slide 1 of Program Benefits Dashboard: Redesigned Executive Storytelling Summary
       let progSlide1 = await progZip.file("ppt/slides/slide1.xml")?.async("string");
-      if (progSlide1 && data.programRollup) {
-        const pr = data.programRollup;
-        if (pr.reportingDate) {
-          progSlide1 = progSlide1.replace("November 27, 2026", escapeXml(pr.reportingDate));
-        }
-        if (pr.approxTeamsRemaining !== undefined) {
-          progSlide1 = progSlide1.replace(
-            "&lt;20&gt;",
-            `&lt;${escapeXml(pr.approxTeamsRemaining)}&gt;`
+      if (progSlide1) {
+        const pr = data.programRollup || {};
+        const drivers = Array.isArray(data.scorecard) ? data.scorecard : [];
+
+        // Compute live Strategic Priority roll-up metrics
+        const calcPriority = (name, defaultIds) => {
+          const matched = drivers.filter((d) => (d.strategicPriority || "").trim() === name);
+          const list = matched.length > 0 ? matched : drivers.filter((d) => defaultIds.includes(d.driverId));
+          const count = list.length || 1;
+          const total = list.reduce((acc, d) => acc + (Number(d.score) || 0), 0);
+          const avg = total / count;
+          const pct = Math.round((avg / 5.0) * 100);
+          return { avg: avg.toFixed(1), pct, list };
+        };
+
+        const pHuman = calcPriority("Human Capacity", ["B1", "B4", "B6", "B8"]);
+        const pTech = calcPriority("Technology Utilization", ["B2", "B5", "B7"]);
+        const pCampus = calcPriority("Campus Development", ["B3", "B9"]);
+
+        // Helper for exact single-run text replacement
+        const replaceText = (orig, nextVal) => {
+          if (typeof nextVal === "string" && nextVal.length > 0 && nextVal !== orig) {
+            progSlide1 = progSlide1.replace(escapeXml(orig), escapeXml(nextVal));
+          }
+        };
+
+        // 1. Header & Narrative
+        replaceText("Langara Collaboration Platform (LCP) Program", pr.programTitle);
+        replaceText("Turning technology investment into organizational value", pr.programSubtitle);
+        const metaLine = `${pr.summaryLabel || "Executive Benefits Summary"}  |  Reporting date: ${pr.reportingDate || "November 27, 2026"}`;
+        replaceText("Executive Benefits Summary  |  Reporting date: November 27, 2026", metaLine);
+        replaceText(
+          "The LCP Program is beginning to translate digital investment into measurable organizational value through improved collaboration, stronger information management, better technology utilization, and operational efficiencies across new department sites.",
+          pr.executiveNarrative
+        );
+
+        // 2. Three KPI Cards
+        replaceText("Investment to date", pr.investmentLabel);
+        replaceText("$612,433", pr.investmentValue);
+        replaceText("FY27 actual spend against $1.49M baseline budget", pr.investmentSubtext);
+
+        replaceText("Delivery progress", pr.deliveryLabel);
+        replaceText("5 of 9", pr.deliveryValue);
+        replaceText("New sites in operation | Project 1 of 7", pr.deliverySubtext);
+
+        replaceText("Forecast position", pr.forecastLabel);
+        replaceText("8%", pr.forecastValue);
+        replaceText("Favorable variance to FY27 baseline budget", pr.forecastSubtext);
+
+        // 3. Section Divider
+        replaceText("LCP Program – Progress to Full Realization", pr.realizationSectionTitle);
+
+        // 4. Four Progress Donut Cards (Live scores, percentages, and dynamic driver lists — positional to prevent collisions)
+        progSlide1 = progSlide1.replace("80% Progress to", `${pHuman.pct}% Progress to`);
+        progSlide1 = progSlide1.replace("76% Progress to", `${pTech.pct}% Progress to`);
+        progSlide1 = progSlide1.replace("79% Progress to", `${pCampus.pct}% Progress to`);
+
+        let fourZeroCount = 0;
+        progSlide1 = progSlide1.replace(/<a:t>4\.0<\/a:t>/g, (match) => {
+          fourZeroCount += 1;
+          if (fourZeroCount === 1) return `<a:t>${escapeXml(pHuman.avg)}</a:t>`;
+          if (fourZeroCount === 2) return `<a:t>${escapeXml(pCampus.avg)}</a:t>`;
+          return match;
+        });
+        progSlide1 = progSlide1.replace("<a:t>3.8</a:t>", `<a:t>${escapeXml(pTech.avg)}</a:t>`);
+        progSlide1 = progSlide1.replace("<a:t>3.9</a:t>", `<a:t>${escapeXml(overallScore)}</a:t>`);
+        progSlide1 = progSlide1.replace("<a:t>78%</a:t>", `<a:t>${realizationPct}%</a:t>`);
+
+        // Sync live Benefits Map driver lists into the 3 Strategic Priority cards
+        const formatDriverList = (list) =>
+          list.map((d) => `${d.driverId}  ${d.name}`).join("\n");
+        if (pHuman.list.length > 0) {
+          replaceText(
+            "B1  Collaboration & Productivity\nB4  Remote Work & Mobility\nB6  Streamlined Processes\nB8  Improved Adoption",
+            formatDriverList(pHuman.list)
           );
         }
-        if (pr.startDate) {
-          progSlide1 = progSlide1.replace("Apr 1, 2025", escapeXml(pr.startDate));
+        if (pTech.list.length > 0) {
+          replaceText(
+            "B2  Data Security & Compliance\nB5  Decision-Making & BI\nB7  Standardization",
+            formatDriverList(pTech.list)
+          );
         }
-        if (pr.endDate) {
-          progSlide1 = progSlide1.replace("Jan 31, 2028", escapeXml(pr.endDate));
+        if (pCampus.list.length > 0) {
+          replaceText(
+            "B3  Simplified IT Management\nB9  Cost Savings",
+            formatDriverList(pCampus.list)
+          );
         }
+
+        // 5. Early Evidence of Organizational Value (4 cards)
+        replaceText("Early Evidence of Organizational Value", pr.earlyEvidenceTitle);
+        const defaultEvidence = [
+          {
+            title: "Folders reduced 541 to 44 (-91.9%)",
+            description: "to simplify navigation and information access"
+          },
+          {
+            title: "Duplicate files reduced by 58.1%",
+            description: "to strengthen a single source of truth"
+          },
+          {
+            title: "Storage reduced by 15.1%",
+            description: "for more efficient use of digital resources"
+          },
+          {
+            title: "100% staff training completion",
+            description: "in the PRM pilot, indicating strong early adoption readiness"
+          }
+        ];
+        const liveEvidence = Array.isArray(pr.earlyEvidence) ? pr.earlyEvidence : [];
+        defaultEvidence.forEach((defEv, idx) => {
+          const liveEv = liveEvidence[idx];
+          if (liveEv) {
+            replaceText(defEv.title, liveEv.title);
+            replaceText(defEv.description, liveEv.description);
+          }
+        });
+
+        // 6. Next Value Opportunity & Footer
+        replaceText("Next Value Opportunity", pr.nextOpportunityTitle);
+        replaceText(
+          "Scale adoption across remaining departments, strengthen information governance, and validate productivity and financial benefits as the program matures.",
+          pr.nextOpportunityText
+        );
+        replaceText(
+          "Early operational evidence shown; realized financial savings not yet fully quantified.",
+          pr.footerNote
+        );
+        const footerRight = `Program Sponsor: ${pr.programSponsor || "Justin Yau"}   |   Program Manager: ${pr.programManager || "Seynabou Diack"}`;
+        replaceText("Program Sponsor: Justin Yau   |   Program Manager: Seynabou Diack", footerRight);
+
         progZip.file("ppt/slides/slide1.xml", progSlide1);
+
+        // 7. Update native PowerPoint Donut Chart XMLs (chart1..chart4) with live percentages
+        const chartUpdates = [
+          { file: "ppt/charts/chart1.xml", defPct: 80, pct: pHuman.pct },
+          { file: "ppt/charts/chart2.xml", defPct: 76, pct: pTech.pct },
+          { file: "ppt/charts/chart3.xml", defPct: 79, pct: pCampus.pct },
+          { file: "ppt/charts/chart4.xml", defPct: 78, pct: realizationPct }
+        ];
+        for (const cu of chartUpdates) {
+          let cXml = await progZip.file(cu.file)?.async("string");
+          if (cXml) {
+            const defRem = 100 - cu.defPct;
+            const liveRem = Math.max(0, 100 - cu.pct);
+            cXml = cXml
+              .replace(`<c:v>${cu.defPct}</c:v>`, `<c:v>${cu.pct}</c:v>`)
+              .replace(`<c:v>${defRem}</c:v>`, `<c:v>${liveRem}</c:v>`);
+            progZip.file(cu.file, cXml);
+          }
+        }
       }
 
       let progSlide2 = await progZip.file("ppt/slides/slide2.xml")?.async("string");
