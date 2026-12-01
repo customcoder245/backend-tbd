@@ -46,13 +46,24 @@ const findBenefitsDoc = async (orgTarget, lean = false, allowFallback = true) =>
 };
 
 /**
+ * Helper: Strictly enforce tenant isolation for non-SuperAdmin users
+ */
+const resolveTenantOrg = (req, requestedOrg) => {
+  const isSuperAdmin = (req.user?.role || "").toLowerCase() === "superadmin";
+  if (isSuperAdmin) {
+    return requestedOrg || req.user?.orgName || "Langara College";
+  }
+  return req.user?.orgName || "Langara College";
+};
+
+/**
  * @desc    Get Benefits Realization data for an organization
  * @route   GET /api/v1/benefits
  * @access  Private
  */
 export const getBenefitsRealization = async (req, res) => {
   try {
-    const orgQuery = req.query.orgName || req.user?.orgName || "Langara College";
+    const orgQuery = resolveTenantOrg(req, req.query.orgName);
     const data = await findBenefitsDoc(orgQuery, true);
 
     if (!data) {
@@ -101,9 +112,7 @@ export const updateActiveCheckpoint = async (req, res) => {
       });
     }
 
-    const isSuperAdmin = req.user?.role?.toLowerCase() === "superadmin";
-    const orgTarget =
-      isSuperAdmin && orgName ? orgName : orgName || req.user?.orgName || "Langara College";
+    const orgTarget = resolveTenantOrg(req, orgName);
     const record = await findBenefitsDoc(orgTarget, false, false);
 
     if (!record) {
@@ -169,9 +178,7 @@ export const updateScorecardDriver = async (req, res) => {
       });
     }
 
-    const isSuperAdmin = req.user?.role?.toLowerCase() === "superadmin";
-    const orgTarget =
-      isSuperAdmin && orgName ? orgName : orgName || req.user?.orgName || "Langara College";
+    const orgTarget = resolveTenantOrg(req, orgName);
     const record = await findBenefitsDoc(orgTarget, false, false);
 
     if (!record) {
@@ -268,9 +275,7 @@ export const updateNeedsAttention = async (req, res) => {
       });
     }
 
-    const isSuperAdmin = req.user?.role?.toLowerCase() === "superadmin";
-    const orgTarget =
-      isSuperAdmin && orgName ? orgName : orgName || req.user?.orgName || "Langara College";
+    const orgTarget = resolveTenantOrg(req, orgName);
     const record = await findBenefitsDoc(orgTarget, false, false);
 
     if (!record) {
@@ -606,7 +611,7 @@ export const updateProgramRollup = async (req, res) => {
       return res.status(403).json({ success: false, message: "Access denied." });
     }
 
-    const { orgName, programRollup } = req.body;
+    const { orgName, programRollup, scorecardScores } = req.body;
     if (!programRollup || typeof programRollup !== "object") {
       return res
         .status(400)
@@ -675,7 +680,40 @@ export const updateProgramRollup = async (req, res) => {
     }
 
     if (Array.isArray(programRollup.budget)) {
-      updated.budget = programRollup.budget;
+      updated.budget = programRollup.budget.map((b) => ({
+        fundType: String(b?.fundType || ""),
+        baseline: String(b?.baseline || ""),
+        ytd: String(b?.ytd || ""),
+        etc: String(b?.etc || ""),
+        eac: String(b?.eac || ""),
+        variance: String(b?.variance || "")
+      }));
+    }
+
+    // Optional atomic update of B1–B9 driver scores + live overall recalculation
+    if (scorecardScores && typeof scorecardScores === "object" && Array.isArray(record.scorecard)) {
+      let scoreSum = 0;
+      let scoreCount = 0;
+      record.scorecard.forEach((drv) => {
+        const raw = scorecardScores[drv.driverId];
+        if (raw !== undefined && raw !== null && !Number.isNaN(Number(raw))) {
+          const clamped = Math.max(0, Math.min(5, Math.round(Number(raw) * 10) / 10));
+          drv.score = clamped;
+        }
+        scoreSum += Number(drv.score) || 0;
+        scoreCount += 1;
+      });
+      if (scoreCount > 0) {
+        const newMean = Math.round((scoreSum / scoreCount) * 10) / 10;
+        record.overallScore = newMean;
+        record.realizationPercentage = Math.round((newMean / (record.targetScore || 5.0)) * 100);
+        // Keep active checkpoint score aligned
+        const activeCp = record.checkpoints?.find(
+          (cp) => cp.checkpointNumber === record.activeCheckpoint
+        );
+        if (activeCp) activeCp.score = newMean;
+      }
+      record.markModified("scorecard");
     }
 
     record.programRollup = updated;
@@ -684,7 +722,7 @@ export const updateProgramRollup = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Program Executive Summary slide content saved.",
+      message: "Program Dashboard figures & slide content saved.",
       data: record
     });
   } catch (error) {
@@ -767,7 +805,7 @@ const styleStatusCell = (cell, status) => {
  */
 export const exportBenefitsExcel = async (req, res) => {
   try {
-    const orgQuery = req.query.orgName || req.user?.orgName || "Langara College";
+    const orgQuery = resolveTenantOrg(req, req.query.orgName);
     const data = await findBenefitsDoc(orgQuery, true);
 
     if (!data) {
@@ -2386,7 +2424,7 @@ const escapeXml = (str) =>
  */
 export const exportBenefitsPptx = async (req, res) => {
   try {
-    const orgQuery = req.query.orgName || req.user?.orgName || "Langara College";
+    const orgQuery = resolveTenantOrg(req, req.query.orgName);
     const deckType = (req.query.type || "prm").toString().toLowerCase();
     const data = await findBenefitsDoc(orgQuery, true);
 
