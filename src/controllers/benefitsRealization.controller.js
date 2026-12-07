@@ -2719,6 +2719,86 @@ export const exportBenefitsPptx = async (req, res) => {
         progZip.file("ppt/slides/slide2.xml", progSlide2);
       }
 
+      // Slide 3 of Program Roll-Up Deck: Strategic Alignment Benefits Map & FY27 Program Budget
+      let progSlide3 = await progZip.file("ppt/slides/slide3.xml")?.async("string");
+      if (progSlide3) {
+        const pr = data.programRollup || {};
+        const repS3 = (orig, val) => {
+          if (typeof val === "string" && val.length > 0 && val !== orig) {
+            progSlide3 = progSlide3.replace(escapeXml(orig), escapeXml(val));
+          }
+        };
+
+        repS3("Reporting Date: November 27, 2026", `Reporting Date: ${pr.reportingDate || "November 27, 2026"}`);
+        repS3("Project 1 of 7", `Project ${pr.projectProgress || "1 of 7"}`);
+        repS3("5 of 9 in Project 1", pr.newSitesInOperation || "5 of 9 in Project 1");
+        repS3(
+          "Approx. 20 Teams  |  Apr 1, 2025 - Jan 31, 2028",
+          `Approx. ${pr.approxTeamsRemaining ?? 20} Teams  |  ${pr.startDate || "Apr 1, 2025"} - ${pr.endDate || "Jan 31, 2028"}`
+        );
+        repS3(
+          "Program Sponsor: Justin Yau   |   Program Manager: Seynabou Diack",
+          `Program Sponsor: ${pr.programSponsor || "Justin Yau"}   |   Program Manager: ${pr.programManager || "Seynabou Diack"}`
+        );
+
+        // Update B1-B9 Benefits Map scores & strategic priorities per row
+        const s3Drivers = [
+          { id: "B1", label: "B1  Improved collaboration and productivity", score: "4.2", prio: "Human Capacity" },
+          { id: "B4", label: "B4  Enable remote work and mobility", score: "3.6", prio: "Human Capacity" },
+          { id: "B6", label: "B6  Streamlined processes", score: "3.7", prio: "Human Capacity" },
+          { id: "B8", label: "B8  Improved adoption", score: "4.5", prio: "Human Capacity" },
+          { id: "B2", label: "B2  Enhanced data security and compliance", score: "3.8", prio: "Technology Utilization" },
+          { id: "B5", label: "B5  Improved decision-making &amp; BI", score: "4.1", prio: "Technology Utilization" },
+          { id: "B7", label: "B7  Standardization", score: "3.5", prio: "Technology Utilization" },
+          { id: "B3", label: "B3  Simplified IT management", score: "4.0", prio: "Campus Development" },
+          { id: "B9", label: "B9  Cost savings", score: "3.9", prio: "Campus Development" }
+        ];
+        if (Array.isArray(data.scorecard)) {
+          s3Drivers.forEach((td) => {
+            const live = data.scorecard.find((d) => d.driverId === td.id);
+            if (!live) return;
+            const pos = progSlide3.indexOf(td.label);
+            if (pos === -1) return;
+            const rowStart = progSlide3.lastIndexOf("<a:tr", pos);
+            const rowEnd = progSlide3.indexOf("</a:tr>", pos);
+            if (rowStart === -1 || rowEnd === -1) return;
+            let rowXml = progSlide3.substring(rowStart, rowEnd);
+            const liveScore = (Number(live.score) || Number(td.score)).toFixed(1);
+            rowXml = rowXml.replace(`<a:t>${td.score}</a:t>`, `<a:t>${escapeXml(liveScore)}</a:t>`);
+            if (live.strategicPriority && live.strategicPriority !== td.prio) {
+              rowXml = rowXml.replace(`<a:t>${td.prio}</a:t>`, `<a:t>${escapeXml(live.strategicPriority)}</a:t>`);
+            }
+            progSlide3 = progSlide3.substring(0, rowStart) + rowXml + progSlide3.substring(rowEnd);
+          });
+        }
+
+        // Update FY27 Budget rows dynamically
+        const defBudget = [
+          { fundType: "Operating (FY27)", baseline: "$9,352", ytd: "$7,862", etc: "$1,490", eac: "$9,352", variance: "0%" },
+          { fundType: "Capital (FY27)", baseline: "$1,481,566", ytd: "$604,571", etc: "$763,194", eac: "$1,367,765", variance: "8%" },
+          { fundType: "TOTAL", baseline: "$1,490,918", ytd: "$612,433", etc: "$764,684", eac: "$1,377,117", variance: "8%" }
+        ];
+        const liveBudget = Array.isArray(pr.budget) ? pr.budget : [];
+        defBudget.forEach((db, idx) => {
+          const lb = liveBudget[idx];
+          if (!lb) return;
+          const pos = progSlide3.indexOf(`<a:t>${db.fundType}</a:t>`);
+          if (pos === -1) return;
+          const rowStart = progSlide3.lastIndexOf("<a:tr", pos);
+          const rowEnd = progSlide3.indexOf("</a:tr>", pos);
+          if (rowStart === -1 || rowEnd === -1) return;
+          let rowXml = progSlide3.substring(rowStart, rowEnd);
+          ["fundType", "baseline", "ytd", "etc", "eac", "variance"].forEach((k) => {
+            if (lb[k] && lb[k] !== db[k]) {
+              rowXml = rowXml.replace(`<a:t>${escapeXml(db[k])}</a:t>`, `<a:t>${escapeXml(lb[k])}</a:t>`);
+            }
+          });
+          progSlide3 = progSlide3.substring(0, rowStart) + rowXml + progSlide3.substring(rowEnd);
+        });
+
+        progZip.file("ppt/slides/slide3.xml", progSlide3);
+      }
+
       const progOut = await progZip.generateAsync({
         type: "nodebuffer",
         compression: "DEFLATE",

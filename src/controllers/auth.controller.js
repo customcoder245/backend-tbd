@@ -355,8 +355,12 @@ export const login = async (req, res) => {
       return res.status(400).json({ message: "Email and password are required" });
     }
 
-    // Use lean() for performance if we don't need mongoose methods here
-    const user = await User.findOne({ email }).lean();
+    // Normalize email (trim whitespace & match case-insensitively)
+    const normalizedEmail = String(email).trim();
+    const escapedEmail = normalizedEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const user = await User.findOne({
+      email: { $regex: new RegExp(`^\\s*${escapedEmail}\\s*$`, "i") }
+    }).lean();
     if (!user) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
