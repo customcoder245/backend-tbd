@@ -10,6 +10,9 @@ import {
   updateCheckpointsTracker,
   updateSurveyQuestions,
   updateProgramRollup,
+  updateSiteKpis,
+  addProjectOrSite,
+  deleteProjectSite,
   exportBenefitsExcel,
   exportBenefitsPptx
 } from "../controllers/benefitsRealization.controller.js";
@@ -221,5 +224,8 @@ router.put("/outcomes", flexibleProtect, updateOutcomes);
 router.put("/checkpoints-tracker", flexibleProtect, updateCheckpointsTracker);
 router.put("/surveys", flexibleProtect, updateSurveyQuestions);
 router.put("/program-rollup", flexibleProtect, updateProgramRollup);
+router.put("/kpis", flexibleProtect, updateSiteKpis);
+router.post("/projects", flexibleProtect, addProjectOrSite);
+router.delete("/projects/:projectId/sites/:siteId", flexibleProtect, deleteProjectSite);
 
 export default router;

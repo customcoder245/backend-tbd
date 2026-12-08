@@ -54,6 +54,33 @@ const needsAttentionSchema = new Schema(
   { _id: false }
 );
 
+const kpiItemSchema = new Schema(
+  {
+    kpiId: { type: String, required: true },
+    name: { type: String, required: true },
+    description: { type: String, default: "" },
+    category: {
+      type: String,
+      enum: ["Technical", "Survey", "Financial", "Adoption"],
+      default: "Technical"
+    },
+    source: { type: String, default: "Technical M365 Audit" },
+    baseline: { type: String, default: "n/a" },
+    actualValue: { type: String, default: "" },
+    variance: { type: String, default: "n/a" },
+    thresholdRule: { type: String, default: "" },
+    finding: { type: String, default: "" },
+    mappingBasis: { type: String, default: "" },
+    ragBasis: { type: String, default: "" },
+    ragStatus: {
+      type: String,
+      enum: ["Green", "Amber", "Red", "Not Quantified", "N/A"],
+      default: "Green"
+    }
+  },
+  { _id: false }
+);
+
 const scorecardDriverSchema = new Schema(
   {
     driverId: { type: String, required: true }, // "B1" to "B9"
@@ -80,7 +107,36 @@ const scorecardDriverSchema = new Schema(
       type: String,
       default: ""
     },
-    evidence: { type: String, default: "" }
+    evidence: { type: String, default: "" },
+    kpis: [kpiItemSchema]
+  },
+  { _id: false }
+);
+
+const siteScorecardSchema = new Schema(
+  {
+    siteId: { type: String, required: true },
+    siteName: { type: String, required: true },
+    departmentCode: { type: String, default: "PRM" },
+    goLiveDate: { type: String, default: "June 2, 2026" },
+    benefitsOwner: { type: String, default: "Joanne Rajotte" },
+    overrideRag: {
+      type: String,
+      enum: ["Auto", "Green", "Amber", "Red"],
+      default: "Auto"
+    },
+    overrideReason: { type: String, default: "" },
+    scorecard: [scorecardDriverSchema]
+  },
+  { _id: false }
+);
+
+const projectWaveSchema = new Schema(
+  {
+    projectId: { type: String, required: true },
+    projectName: { type: String, required: true },
+    status: { type: String, default: "Active" },
+    sites: [siteScorecardSchema]
   },
   { _id: false }
 );
@@ -504,7 +560,14 @@ const benefitsRealizationSchema = new Schema(
         floorStatus: { type: String, default: "On Target" },
         source: { type: String, enum: ["Internal", "MS Forms"], default: "MS Forms" }
       }
-    ]
+    ],
+    siteOverrideRag: {
+      type: String,
+      enum: ["Auto", "Green", "Amber", "Red"],
+      default: "Auto"
+    },
+    siteOverrideReason: { type: String, default: "" },
+    projects: [projectWaveSchema]
   },
   {
     timestamps: true

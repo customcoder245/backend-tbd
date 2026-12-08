@@ -1,9 +1,14 @@
 import BenefitsRealization from "../models/benefitsRealization.model.js";
-import ExcelJS from "exceljs";
 import JSZip from "jszip";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
+import {
+  computeRagSummary,
+  hydrateRecordWithRagAndProjects,
+  hydrateScorecardKpis
+} from "../utils/benefitsRagHelper.js";
+import { buildSixTabBenefitsWorkbook } from "../utils/benefitsExcelBuilder.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -75,7 +80,7 @@ export const getBenefitsRealization = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      data
+      data: hydrateRecordWithRagAndProjects(data)
     });
   } catch (error) {
     console.error("[BENEFITS GET ERROR]", error);
@@ -526,13 +531,11 @@ export const updateCheckpointsTracker = async (req, res) => {
     });
   } catch (error) {
     console.error("[CHECKPOINTS TRACKER UPDATE ERROR]", error);
-    return res
-      .status(500)
-      .json({
-        success: false,
-        message: "Failed to update checkpoints tracker",
-        error: error.message
-      });
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update checkpoints tracker",
+      error: error.message
+    });
   }
 };
 
@@ -613,9 +616,7 @@ export const updateProgramRollup = async (req, res) => {
 
     const { orgName, programRollup, scorecardScores } = req.body;
     if (!programRollup || typeof programRollup !== "object") {
-      return res
-        .status(400)
-        .json({ success: false, message: "programRollup object is required." });
+      return res.status(400).json({ success: false, message: "programRollup object is required." });
     }
 
     const orgTarget = isSuperAdmin
@@ -723,7 +724,7 @@ export const updateProgramRollup = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Program Dashboard figures & slide content saved.",
-      data: record
+      data: hydrateRecordWithRagAndProjects(record)
     });
   } catch (error) {
     console.error("[PROGRAM ROLLUP UPDATE ERROR]", error);
@@ -736,66 +737,281 @@ export const updateProgramRollup = async (req, res) => {
 };
 
 /**
- * Helper: Apply uniform thin border to a cell
+ * @desc    Update KPI-level RAG items (+/- add/remove/edit/N/A) & Benefits Owner Site RAG Override
+ * @route   PUT /api/v1/benefits/kpis
+ * @access  Private (Admin / SuperAdmin)
  */
-const applyCellBorder = (cell, color = "E2E8F0") => {
-  cell.border = {
-    top: { style: "thin", color: { argb: color } },
-    left: { style: "thin", color: { argb: color } },
-    bottom: { style: "thin", color: { argb: color } },
-    right: { style: "thin", color: { argb: color } }
-  };
+export const updateSiteKpis = async (req, res) => {
+  try {
+    const userRole = (req.user?.role || "").toLowerCase();
+    const isSuperAdmin = userRole === "superadmin";
+    if (!isSuperAdmin && userRole !== "admin") {
+      return res.status(403).json({ success: false, message: "Access denied." });
+    }
+
+    const { orgName, projectId, siteId, scorecard, overrideRag, overrideReason } = req.body;
+    const orgTarget = resolveTenantOrg(req, orgName);
+    const record = await findBenefitsDoc(orgTarget, false, false);
+    if (!record) {
+      return res
+        .status(404)
+        .json({ success: false, message: `Record for '${orgTarget}' not found.` });
+    }
+
+    // Ensure projects array is hydrated before mutating
+    const hydrated = hydrateRecordWithRagAndProjects(record);
+    if (!Array.isArray(record.projects) || record.projects.length === 0) {
+      record.projects = hydrated.projects.map(({ siteRagCounts, ...p }) => ({
+        ...p,
+        sites: (p.sites || []).map(({ ragSummary, ...s }) => s)
+      }));
+    }
+
+    const sanitizeScorecard = (sc = []) =>
+      (sc || []).map((drv) => ({
+        driverId: String(drv.driverId || ""),
+        name: String(drv.name || ""),
+        score: Number(drv.score) || 0,
+        target: Number(drv.target) || 5.0,
+        status: drv.status || "On Track",
+        strategicPriority: drv.strategicPriority || "Human Capacity",
+        measurableKpis: String(drv.measurableKpis || ""),
+        evidence: String(drv.evidence || ""),
+        kpis: Array.isArray(drv.kpis)
+          ? drv.kpis.map((k, idx) => ({
+              kpiId: String(k.kpiId || `${drv.driverId}-K${idx + 1}`),
+              name: String(k.name || "Untitled KPI"),
+              description: String(k.description || ""),
+              category: ["Technical", "Survey", "Financial", "Adoption"].includes(k.category)
+                ? k.category
+                : "Technical",
+              source: String(k.source || "Technical M365 Audit"),
+              baseline: String(k.baseline || "n/a"),
+              actualValue: String(k.actualValue || ""),
+              variance: String(k.variance || "n/a"),
+              thresholdRule: String(k.thresholdRule || ""),
+              finding: String(k.finding || ""),
+              mappingBasis: String(k.mappingBasis || ""),
+              ragBasis: String(k.ragBasis || ""),
+              ragStatus: ["Green", "Amber", "Red", "Not Quantified", "N/A"].includes(k.ragStatus)
+                ? k.ragStatus
+                : "Not Quantified"
+            }))
+          : []
+      }));
+
+    const validOverride = ["Auto", "Green", "Amber", "Red"].includes(overrideRag)
+      ? overrideRag
+      : undefined;
+
+    const targetProjId = projectId || "P1";
+    const targetSiteId = siteId || "P1-S1";
+    const proj = record.projects.find((p) => p.projectId === targetProjId) || record.projects[0];
+    const site = proj?.sites?.find((s) => s.siteId === targetSiteId) || proj?.sites?.[0];
+
+    if (site) {
+      if (Array.isArray(scorecard)) {
+        site.scorecard = sanitizeScorecard(scorecard);
+      }
+      if (validOverride) {
+        site.overrideRag = validOverride;
+      }
+      if (typeof overrideReason === "string") {
+        site.overrideReason = overrideReason;
+      }
+    }
+
+    // Keep top-level scorecard & override synced when updating the primary site (P1-S1)
+    if (
+      !siteId ||
+      targetSiteId === "P1-S1" ||
+      (proj?.projectId === "P1" && site?.siteId === proj?.sites?.[0]?.siteId)
+    ) {
+      if (Array.isArray(scorecard)) {
+        record.scorecard = sanitizeScorecard(scorecard);
+        record.markModified("scorecard");
+      }
+      if (validOverride) {
+        record.siteOverrideRag = validOverride;
+      }
+      if (typeof overrideReason === "string") {
+        record.siteOverrideReason = overrideReason;
+      }
+    }
+
+    record.markModified("projects");
+    await record.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Site KPIs & RAG status saved successfully.",
+      data: hydrateRecordWithRagAndProjects(record)
+    });
+  } catch (error) {
+    console.error("[SITE KPIS UPDATE ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update site KPIs",
+      error: error.message
+    });
+  }
 };
 
 /**
- * Helper: Format status badge cell
+ * @desc    Add a new Project Wave or Department Site (inheriting standard B1-B9 KPI template)
+ * @route   POST /api/v1/benefits/projects
+ * @access  Private (Admin / SuperAdmin)
  */
-const styleStatusCell = (cell, status) => {
-  const norm = (status || "").toString().trim().toUpperCase();
-  let bg = "F1F5F9";
-  let fg = "475569";
+export const addProjectOrSite = async (req, res) => {
+  try {
+    const userRole = (req.user?.role || "").toLowerCase();
+    const isSuperAdmin = userRole === "superadmin";
+    if (!isSuperAdmin && userRole !== "admin") {
+      return res.status(403).json({ success: false, message: "Access denied." });
+    }
 
-  if (
-    norm.includes("TRACK") ||
-    norm.includes("COMPLETED") ||
-    norm.includes("VERIFIED") ||
-    norm.includes("ENFORCED") ||
-    norm.includes("ADOPTION")
-  ) {
-    bg = "E8F8EE";
-    fg = "1E824C";
-  } else if (norm.includes("PROGRESS") || norm.includes("ACTIVE")) {
-    bg = "EBF5FB";
-    fg = "1D4ED8";
-  } else if (norm.includes("MONITOR") || norm.includes("MEDIUM")) {
-    bg = "FFF9E6";
-    fg = "B45309";
-  } else if (
-    norm.includes("CRITICAL") ||
-    norm.includes("RISK") ||
-    norm.includes("HIGH") ||
-    norm.includes("WEAK")
-  ) {
-    bg = "FEE2E2";
-    fg = "B91C1C";
-  } else if (norm.includes("UPCOMING")) {
-    bg = "F8FAFC";
-    fg = "64748B";
+    const {
+      orgName,
+      mode = "site",
+      projectId,
+      projectName,
+      siteName,
+      departmentCode,
+      goLiveDate,
+      benefitsOwner
+    } = req.body;
+
+    const orgTarget = resolveTenantOrg(req, orgName);
+    const record = await findBenefitsDoc(orgTarget, false, false);
+    if (!record) {
+      return res
+        .status(404)
+        .json({ success: false, message: `Record for '${orgTarget}' not found.` });
+    }
+
+    const hydrated = hydrateRecordWithRagAndProjects(record);
+    if (!Array.isArray(record.projects) || record.projects.length === 0) {
+      record.projects = hydrated.projects.map(({ siteRagCounts, ...p }) => ({
+        ...p,
+        sites: (p.sites || []).map(({ ragSummary, ...s }) => s)
+      }));
+    }
+
+    // Clone standard org B1-B9 KPI template with clean initial values for new sites
+    const templateScorecard = hydrateScorecardKpis(record.scorecard || []).map((drv) => ({
+      ...drv,
+      score: 0,
+      status: "Progressing",
+      evidence: "Pending site baseline assessment",
+      kpis: (drv.kpis || []).map((k, idx) => ({
+        kpiId: `${drv.driverId}-K${idx + 1}`,
+        name: k.name,
+        category: k.category || "Technical",
+        actualValue: "Pending",
+        thresholdRule: k.thresholdRule || "",
+        ragStatus: "Not Quantified"
+      }))
+    }));
+
+    const buildNewSite = (pId, nextIdx) => ({
+      siteId: `${pId}-S${nextIdx}`,
+      siteName: String(siteName || `Department Site ${nextIdx}`).trim(),
+      departmentCode: String(departmentCode || `DEPT-${nextIdx}`)
+        .trim()
+        .toUpperCase(),
+      goLiveDate: String(goLiveDate || "TBD").trim(),
+      benefitsOwner: String(benefitsOwner || "TBD").trim(),
+      overrideRag: "Auto",
+      overrideReason: "",
+      scorecard: templateScorecard
+    });
+
+    if (mode === "project") {
+      const nextProjNum = record.projects.length + 1;
+      const newProjId = `P${nextProjNum}`;
+      const newProject = {
+        projectId: newProjId,
+        projectName: String(projectName || `Project ${nextProjNum}`).trim(),
+        status: "Active",
+        sites: siteName ? [buildNewSite(newProjId, 1)] : []
+      };
+      record.projects.push(newProject);
+    } else {
+      const targetProj =
+        record.projects.find((p) => p.projectId === projectId) || record.projects[0];
+      const nextSiteNum = (targetProj.sites?.length || 0) + 1;
+      targetProj.sites = targetProj.sites || [];
+      targetProj.sites.push(buildNewSite(targetProj.projectId, nextSiteNum));
+    }
+
+    record.markModified("projects");
+    await record.save();
+
+    return res.status(201).json({
+      success: true,
+      message: mode === "project" ? "New Project added." : "New Department Site added.",
+      data: hydrateRecordWithRagAndProjects(record)
+    });
+  } catch (error) {
+    console.error("[ADD PROJECT/SITE ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to add project or site",
+      error: error.message
+    });
   }
+};
 
-  cell.fill = {
-    type: "pattern",
-    pattern: "solid",
-    fgColor: { argb: bg }
-  };
-  cell.font = {
-    name: "Segoe UI",
-    size: 10,
-    bold: true,
-    color: { argb: fg }
-  };
-  cell.alignment = { horizontal: "center", vertical: "middle" };
-  applyCellBorder(cell, "CBD5E1");
+/**
+ * @desc    Delete a Department Site from a Project
+ * @route   DELETE /api/v1/benefits/projects/:projectId/sites/:siteId
+ * @access  Private (Admin / SuperAdmin)
+ */
+export const deleteProjectSite = async (req, res) => {
+  try {
+    const userRole = (req.user?.role || "").toLowerCase();
+    const isSuperAdmin = userRole === "superadmin";
+    if (!isSuperAdmin && userRole !== "admin") {
+      return res.status(403).json({ success: false, message: "Access denied." });
+    }
+
+    const { projectId, siteId } = req.params;
+    const orgTarget = resolveTenantOrg(req, req.query.orgName);
+    const record = await findBenefitsDoc(orgTarget, false, false);
+    if (!record) {
+      return res
+        .status(404)
+        .json({ success: false, message: `Record for '${orgTarget}' not found.` });
+    }
+
+    const proj = (record.projects || []).find((p) => p.projectId === projectId);
+    if (!proj) {
+      return res.status(404).json({ success: false, message: "Project not found." });
+    }
+
+    if (projectId === "P1" && siteId === "P1-S1") {
+      return res
+        .status(400)
+        .json({ success: false, message: "Primary baseline site (PRM) cannot be deleted." });
+    }
+
+    proj.sites = (proj.sites || []).filter((s) => s.siteId !== siteId);
+    record.markModified("projects");
+    await record.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Site removed.",
+      data: hydrateRecordWithRagAndProjects(record)
+    });
+  } catch (error) {
+    console.error("[DELETE SITE ERROR]", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete site",
+      error: error.message
+    });
+  }
 };
 
 /**
@@ -806,1589 +1022,32 @@ const styleStatusCell = (cell, status) => {
 export const exportBenefitsExcel = async (req, res) => {
   try {
     const orgQuery = resolveTenantOrg(req, req.query.orgName);
-    const data = await findBenefitsDoc(orgQuery, true);
+    const rawData = await findBenefitsDoc(orgQuery, true);
 
-    if (!data) {
+    if (!rawData) {
       return res.status(404).json({ message: "Benefits record not found" });
     }
-
-    const wb = new ExcelJS.Workbook();
-    wb.creator = "POD-360 Platform";
-    wb.lastModifiedBy = "Langara College LCP Team";
-    wb.created = new Date();
-    wb.modified = new Date();
-
-    // =========================================================================
-    // SHEET 1: EXECUTIVE DASHBOARD
-    // =========================================================================
-    const ws1 = wb.addWorksheet("Executive Dashboard", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 5 }]
-    });
-
-    // Title Banner
-    ws1.mergeCells("A2:G2");
-    const titleCell = ws1.getCell("A2");
-    titleCell.value = "LANGARA COLLABORATION PLATFORM (LCP) | PID 6738";
-    titleCell.font = { name: "Segoe UI", size: 15, bold: true, color: { argb: "FFFFFF" } };
-    titleCell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "E65100" } };
-    titleCell.alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    ws1.getRow(2).height = 36;
-
-    // Subtitle Banner
-    ws1.mergeCells("A3:G3");
-    const subCell = ws1.getCell("A3");
-    subCell.value =
-      "Admin Group 1 — Privacy & Records Management (PRM) • 90-Day Post-Go-Live Review Gate";
-    subCell.font = { name: "Segoe UI", size: 11, bold: true, color: { argb: "FFFFFF" } };
-    subCell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F57C00" } };
-    subCell.alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    ws1.getRow(3).height = 24;
-
-    // Metadata Bar
-    ws1.mergeCells("A4:G4");
-    const metaCell = ws1.getCell("A4");
-    metaCell.value = `Organization: ${data.orgName}   |   Business Unit: PRM   |   Go-Live: June 2, 2026   |   Active Gate: Checkpoint ${data.activeCheckpointNumber}   |   Export Date: ${new Date().toLocaleDateString("en-CA")}`;
-    metaCell.font = { name: "Segoe UI", size: 9.5, italic: true, color: { argb: "334155" } };
-    metaCell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF7ED" } };
-    metaCell.alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    ws1.getRow(4).height = 20;
-
-    // Section 1: KPI Summary Cards
-    ws1.mergeCells("A6:G6");
-    const kpiHeader = ws1.getCell("A6");
-    kpiHeader.value = "1. EXECUTIVE KPI SUMMARY & REALIZATION INDEX";
-    kpiHeader.font = { name: "Segoe UI", size: 11, bold: true, color: { argb: "FFFFFF" } };
-    kpiHeader.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-    kpiHeader.alignment = { vertical: "middle", indent: 1 };
-    ws1.getRow(6).height = 26;
-
-    const kpiRows = [
-      [
-        "Overall Program Score",
-        `${data.overallScore} / ${data.targetScore || 5.0}`,
-        "Realization Index",
-        `${data.realizationPercentage || 78}%`,
-        "Status",
-        "Progressing (On Track for Closure)"
-      ],
-      [
-        "Active Review Stage",
-        `Checkpoint ${data.activeCheckpointNumber} (90-Day Review)`,
-        "Target Review Date",
-        "November 2026",
-        "Governance",
-        "Steering Committee Active"
-      ],
-      [
-        "Folder Count Reduction",
-        `${data.outcomes?.folderCount?.baseline || 541} ➔ ${data.outcomes?.folderCount?.current || 44}`,
-        "Reduction Rate",
-        `${data.outcomes?.folderCount?.percentChange || -91.9}%`,
-        "Structure",
-        "Flatter Depth (8 ➔ 2)"
-      ],
-      [
-        "Duplicate File Hygiene",
-        `${data.outcomes?.duplicateFiles?.baseline || 117} ➔ ${data.outcomes?.duplicateFiles?.current || 49}`,
-        "Reduction Rate",
-        `${data.outcomes?.duplicateFiles?.percentChange || -58.1}%`,
-        "Hygiene",
-        "Less Redundancy"
-      ],
-      [
-        "Generic Filenames",
-        `${data.outcomes?.genericNames?.baseline || 347} ➔ ${data.outcomes?.genericNames?.current || 41}`,
-        "Reduction Rate",
-        `${data.outcomes?.genericNames?.percentChange || -88.2}%`,
-        "Findability",
-        "Standardized Metadata"
-      ],
-      [
-        "Access Control Grants",
-        "0 'Everyone' grants",
-        "Folder Exceptions",
-        "0 Exceptions",
-        "Compliance",
-        "BC FIPPA Baseline Enforced"
-      ],
-      [
-        "Staff Training Adoption",
-        `${data.outcomes?.trainedStaff || 10} / ${data.outcomes?.totalStaff || 10}`,
-        "Adoption Rate",
-        "100%",
-        "Enablement",
-        "All Site Owners Trained"
-      ]
-    ];
-
-    kpiRows.forEach((r, idx) => {
-      const rowNum = 7 + idx;
-      const row = ws1.getRow(rowNum);
-      row.values = [r[0], r[1], r[2], r[3], r[4], r[5]];
-      row.height = 21;
-      row.font = { name: "Segoe UI", size: 10 };
-
-      // Style label cells
-      [1, 3, 5].forEach((cIdx) => {
-        const c = row.getCell(cIdx);
-        c.font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "475569" } };
-        c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F8FAFC" } };
-        applyCellBorder(c);
-      });
-      // Style value cells
-      [2, 4, 6].forEach((cIdx) => {
-        const c = row.getCell(cIdx);
-        c.font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "0F172A" } };
-        if (cIdx === 2 && rowNum === 7) {
-          c.font = { name: "Segoe UI", size: 12, bold: true, color: { argb: "E65100" } };
-        }
-        applyCellBorder(c);
-      });
-    });
-
-    // Section 2: Strategic Pillars
-    const pillarStartRow = 16;
-    ws1.mergeCells(`A${pillarStartRow}:G${pillarStartRow}`);
-    const pillarHeader = ws1.getCell(`A${pillarStartRow}`);
-    pillarHeader.value = "2. STRATEGIC PILLARS REALIZATION STATUS";
-    pillarHeader.font = { name: "Segoe UI", size: 11, bold: true, color: { argb: "FFFFFF" } };
-    pillarHeader.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-    pillarHeader.alignment = { vertical: "middle", indent: 1 };
-    ws1.getRow(pillarStartRow).height = 26;
-
-    // Pillar Table Header
-    const pThRow = ws1.getRow(pillarStartRow + 1);
-    pThRow.values = [
-      "Pillar Dimension",
-      "Health Status",
-      "Target",
-      "Score",
-      "Performance Summary",
-      "",
-      ""
-    ];
-    ws1.mergeCells(`E${pillarStartRow + 1}:G${pillarStartRow + 1}`);
-    pThRow.height = 22;
-    pThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "FFFFFF" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "334155" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c, "1E293B");
-    });
-
-    (data.pillars || []).forEach((p, idx) => {
-      const rNum = pillarStartRow + 2 + idx;
-      const row = ws1.getRow(rNum);
-      row.values = [p.name, p.status, 5.0, p.score, p.summary, "", ""];
-      ws1.mergeCells(`E${rNum}:G${rNum}`);
-      row.height = 22;
-
-      const cName = row.getCell(1);
-      cName.font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "0F172A" } };
-      applyCellBorder(cName);
-
-      const cStatus = row.getCell(2);
-      styleStatusCell(cStatus, p.status);
-
-      const cTgt = row.getCell(3);
-      cTgt.alignment = { horizontal: "center", vertical: "middle" };
-      cTgt.font = { name: "Segoe UI", size: 10, color: { argb: "64748B" } };
-      applyCellBorder(cTgt);
-
-      const cScore = row.getCell(4);
-      cScore.alignment = { horizontal: "center", vertical: "middle" };
-      cScore.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "E65100" } };
-      applyCellBorder(cScore);
-
-      const cSumm = row.getCell(5);
-      cSumm.font = { name: "Segoe UI", size: 9.5, color: { argb: "334155" } };
-      cSumm.alignment = { vertical: "middle" };
-      applyCellBorder(cSumm);
-      applyCellBorder(row.getCell(6));
-      applyCellBorder(row.getCell(7));
-    });
-
-    // Strategic Alignment Statement Callout
-    const stmtRow = pillarStartRow + 7;
-    ws1.mergeCells(`A${stmtRow}:G${stmtRow}`);
-    const stmtHeader = ws1.getCell(`A${stmtRow}`);
-    stmtHeader.value = "STRATEGIC ALIGNMENT MANDATE";
-    stmtHeader.font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "E65100" } };
-    stmtHeader.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF7ED" } };
-    stmtHeader.alignment = { indent: 1 };
-    ws1.getRow(stmtRow).height = 20;
-
-    ws1.mergeCells(`A${stmtRow + 1}:G${stmtRow + 2}`);
-    const stmtBody = ws1.getCell(`A${stmtRow + 1}`);
-    stmtBody.value = `"${data.strategicAlignmentStatement || "Advances Langara's Digital Roadmap by modernizing information management, strengthening collaboration, and enabling a more secure, compliant and efficient service environment."}"`;
-    stmtBody.font = { name: "Segoe UI", size: 10, italic: true, color: { argb: "1E293B" } };
-    stmtBody.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFDF9" } };
-    stmtBody.alignment = { vertical: "middle", wrapText: true, indent: 1 };
-    applyCellBorder(stmtBody);
-
-    ws1.columns = [
-      { width: 30 },
-      { width: 22 },
-      { width: 22 },
-      { width: 18 },
-      { width: 25 },
-      { width: 25 },
-      { width: 25 }
-    ];
-
-    // =========================================================================
-    // SHEET 2: BENEFITS SCORECARD (B1 - B9)
-    // =========================================================================
-    const ws2 = wb.addWorksheet("Benefits Scorecard", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 4 }]
-    });
-
-    ws2.mergeCells("A2:F2");
-    const scTitle = ws2.getCell("A2");
-    scTitle.value = "STRATEGIC BENEFITS SCORECARD (DRIVERS B1 – B9)";
-    scTitle.font = { name: "Segoe UI", size: 13, bold: true, color: { argb: "FFFFFF" } };
-    scTitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "E65100" } };
-    scTitle.alignment = { vertical: "middle", indent: 1 };
-    ws2.getRow(2).height = 30;
-
-    const scThRow = ws2.getRow(4);
-    scThRow.values = [
-      "Driver ID",
-      "Strategic Driver Name",
-      "Target (0–5)",
-      "Current Score",
-      "Status",
-      "Operational Evidence & Metrics"
-    ];
-    scThRow.height = 26;
-    scThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c, "0F172A");
-    });
-    scThRow.getCell(2).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    scThRow.getCell(6).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    (data.scorecard || []).forEach((b, idx) => {
-      const rNum = 5 + idx;
-      const row = ws2.getRow(rNum);
-      row.values = [b.driverId, b.name, b.target || 5.0, b.score, b.status, b.evidence];
-      row.height = 23;
-      const isZebra = idx % 2 === 1;
-      const rowBg = isZebra ? "F8FAFC" : "FFFFFF";
-
-      const cId = row.getCell(1);
-      cId.font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "E65100" } };
-      cId.alignment = { horizontal: "center", vertical: "middle" };
-      cId.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-      applyCellBorder(cId);
-
-      const cName = row.getCell(2);
-      cName.font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "0F172A" } };
-      cName.alignment = { vertical: "middle", indent: 1 };
-      cName.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-      applyCellBorder(cName);
-
-      const cTgt = row.getCell(3);
-      cTgt.font = { name: "Segoe UI", size: 10, color: { argb: "64748B" } };
-      cTgt.alignment = { horizontal: "center", vertical: "middle" };
-      cTgt.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-      applyCellBorder(cTgt);
-
-      const cScore = row.getCell(4);
-      cScore.font = { name: "Segoe UI", size: 11, bold: true, color: { argb: "0F172A" } };
-      cScore.alignment = { horizontal: "center", vertical: "middle" };
-      cScore.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-      applyCellBorder(cScore);
-
-      const cStatus = row.getCell(5);
-      styleStatusCell(cStatus, b.status);
-
-      const cEv = row.getCell(6);
-      cEv.font = { name: "Segoe UI", size: 9.5, color: { argb: "334155" } };
-      cEv.alignment = { vertical: "middle", indent: 1 };
-      cEv.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-      applyCellBorder(cEv);
-    });
-
-    // Summary Mean Row
-    const meanRowNum = 5 + (data.scorecard || []).length;
-    const meanRow = ws2.getRow(meanRowNum);
-    const liveMeanPct = Math.round(Number(data.realizationPercentage) || 78);
-    meanRow.values = [
-      "MEAN",
-      "Health Scorecard Average",
-      5.0,
-      data.overallScore,
-      `${liveMeanPct}% INDEX`,
-      "Active Gate 2/3 Benchmark Satisfied; Transition Authorized to Checkpoint 4."
-    ];
-    meanRow.height = 25;
-    meanRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "0F172A" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF7ED" } };
-      applyCellBorder(c, "E2E8F0");
-    });
-    meanRow.getCell(1).alignment = { horizontal: "center", vertical: "middle" };
-    meanRow.getCell(3).alignment = { horizontal: "center", vertical: "middle" };
-    meanRow.getCell(4).alignment = { horizontal: "center", vertical: "middle" };
-    meanRow.getCell(4).font = { name: "Segoe UI", size: 12, bold: true, color: { argb: "E65100" } };
-    meanRow.getCell(5).alignment = { horizontal: "center", vertical: "middle" };
-
-    ws2.columns = [
-      { width: 14 },
-      { width: 34 },
-      { width: 16 },
-      { width: 16 },
-      { width: 18 },
-      { width: 62 }
-    ];
-
-    // =========================================================================
-    // SHEET 3: STAGE-GATE CHECKPOINTS
-    // =========================================================================
-    const ws3 = wb.addWorksheet("Stage-Gate Checkpoints", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 4 }]
-    });
-
-    ws3.mergeCells("A2:F2");
-    const cpTitle = ws3.getCell("A2");
-    cpTitle.value = "STAGE-GATE BENEFIT CHECKPOINTS ROADMAP";
-    cpTitle.font = { name: "Segoe UI", size: 13, bold: true, color: { argb: "FFFFFF" } };
-    cpTitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "E65100" } };
-    cpTitle.alignment = { vertical: "middle", indent: 1 };
-    ws3.getRow(2).height = 30;
-
-    const cpThRow = ws3.getRow(4);
-    cpThRow.values = [
-      "Checkpoint #",
-      "Review Phase Name",
-      "Target Review Date",
-      "Provisional Score",
-      "Stage Status",
-      "Review Gate Notes & Milestones"
-    ];
-    cpThRow.height = 26;
-    cpThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c, "0F172A");
-    });
-    cpThRow.getCell(2).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    cpThRow.getCell(6).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    (data.checkpoints || []).forEach((cp, idx) => {
-      const rNum = 5 + idx;
-      const row = ws3.getRow(rNum);
-      const isActive = Number(cp.checkpointNumber) === Number(data.activeCheckpointNumber);
-      const cpNum = Number(cp.checkpointNumber);
-      const scoreDisplay = cp.score
-        ? `${Number(cp.score).toFixed(1)} / 5.0`
-        : cpNum === 1
-          ? "n/a / 5.0"
-          : "TBC / 5.0";
-      row.values = [
-        `Checkpoint ${cp.checkpointNumber}`,
-        cp.name,
-        cp.targetDate,
-        scoreDisplay,
-        cp.status,
-        cp.notes
-      ];
-      row.height = 24;
-
-      const rowBg = isActive ? "FFF7ED" : idx % 2 === 1 ? "F8FAFC" : "FFFFFF";
-
-      row.eachCell((c, cIdx) => {
-        c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-        c.font = { name: "Segoe UI", size: 10, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-
-      row.getCell(1).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(1).font = {
-        name: "Segoe UI",
-        size: 10,
-        bold: true,
-        color: { argb: isActive ? "E65100" : "0F172A" }
-      };
-      row.getCell(3).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(4).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(4).font = {
-        name: "Segoe UI",
-        size: 10.5,
-        bold: true,
-        color: { argb: isActive ? "E65100" : "0F172A" }
-      };
-
-      const cStatus = row.getCell(5);
-      styleStatusCell(cStatus, cp.status);
-    });
-
-    ws3.columns = [
-      { width: 18 },
-      { width: 28 },
-      { width: 22 },
-      { width: 18 },
-      { width: 18 },
-      { width: 55 }
-    ];
-
-    // =========================================================================
-    // SHEET 4: INFORMATION HYGIENE & OUTCOMES
-    // =========================================================================
-    const ws4 = wb.addWorksheet("Hygiene & Outcomes", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 4 }]
-    });
-
-    ws4.mergeCells("A2:F2");
-    const hygTitle = ws4.getCell("A2");
-    hygTitle.value = "KEY OPERATIONAL OUTCOMES & INFORMATION HYGIENE (POST-GO-LIVE)";
-    hygTitle.font = { name: "Segoe UI", size: 13, bold: true, color: { argb: "FFFFFF" } };
-    hygTitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "E65100" } };
-    hygTitle.alignment = { vertical: "middle", indent: 1 };
-    ws4.getRow(2).height = 30;
-
-    const hygThRow = ws4.getRow(4);
-    hygThRow.values = [
-      "Metric Dimension",
-      "Pre-Migration Baseline",
-      "Post-Go-Live Current",
-      "Percentage Improvement",
-      "Operational Status",
-      "Business Impact"
-    ];
-    hygThRow.height = 26;
-    hygThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c, "0F172A");
-    });
-    hygThRow.getCell(1).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    hygThRow.getCell(6).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    const hygieneData = [
-      [
-        "Folder Architecture (Total Folders)",
-        data.outcomes?.folderCount?.baseline || 541,
-        data.outcomes?.folderCount?.current || 44,
-        `${data.outcomes?.folderCount?.percentChange || -91.9}%`,
-        "Simpler Structure",
-        "Maximum folder depth collapsed from 8 levels to 2; drastically reduced click fatigue."
-      ],
-      [
-        "ROT (Redundant, Obsolete, Trivial) Files",
-        2175,
-        1300,
-        "-40.2%",
-        "Hygiene Target",
-        "40.2% ROT files eliminated (target: 50%); ongoing archiving in progress."
-      ],
-      [
-        "Duplicate File Hygiene",
-        data.outcomes?.duplicateFiles?.baseline || 117,
-        data.outcomes?.duplicateFiles?.current || 49,
-        `${data.outcomes?.duplicateFiles?.percentChange || -58.1}%`,
-        "Less Redundancy",
-        "Reduces storage sprawl and eliminates confusion regarding single source of truth."
-      ],
-      [
-        "Generic / Ambiguous Filenames",
-        data.outcomes?.genericNames?.baseline || 347,
-        data.outcomes?.genericNames?.current || 41,
-        `${data.outcomes?.genericNames?.percentChange || -88.2}%`,
-        "Better Findability",
-        "M365 enterprise search yields relevant documents instantly."
-      ],
-      [
-        "Total Storage Footprint",
-        "3.90 GB",
-        "3.31 GB",
-        "-15.1%",
-        "Cost Efficiency",
-        "Cloud storage footprint decreased by 15.1% through pre-migration cleanup."
-      ],
-      [
-        "Version Token Filenames ('v2/final/draft')",
-        468,
-        607,
-        "+29.7%",
-        "Monitor / Habit",
-        "Staff manual versioning habit under active monitoring; co-authoring & OneDrive sync clinics scheduled."
-      ],
-      [
-        "Everyone Access Grants",
-        0,
-        data.outcomes?.everyoneGrants || 0,
-        "0 grants",
-        "Governance Enforced",
-        "Zero unauthorized open grants; confidentiality baseline maintained."
-      ],
-      [
-        "Folder-Level Security Exceptions",
-        0,
-        data.outcomes?.folderExceptions || 0,
-        "0 exceptions",
-        "Clean Permissions",
-        "Strict site-level permission inheritance preventing accidental privilege escalation."
-      ],
-      [
-        "Staff Training Completion",
-        "-",
-        `${data.outcomes?.trainedStaff ?? 2} / ${data.outcomes?.totalStaff ?? 2}`,
-        "100%",
-        "Full Adoption",
-        "All PRM site owners and members fully trained on modern SharePoint practices."
-      ],
-      [
-        "Active Collaboration Files in Cloud",
-        "-",
-        data.outcomes?.activeFiles || 227,
-        "-",
-        "Active Adoption",
-        "Documents transitioned from local drives into managed Microsoft 365 cloud collaboration."
-      ]
-    ];
-
-    hygieneData.forEach((h, idx) => {
-      const rNum = 5 + idx;
-      const row = ws4.getRow(rNum);
-      row.values = [h[0], h[1], h[2], h[3], h[4], h[5]];
-      row.height = 24;
-      const rowBg = idx % 2 === 1 ? "F8FAFC" : "FFFFFF";
-
-      row.eachCell((c) => {
-        c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-        c.font = { name: "Segoe UI", size: 10, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-
-      row.getCell(2).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(3).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(3).font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "0F172A" } };
-      row.getCell(4).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(4).font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "E65100" } };
-
-      const cStatus = row.getCell(5);
-      styleStatusCell(cStatus, h[4]);
-    });
-
-    ws4.columns = [
-      { width: 34 },
-      { width: 24 },
-      { width: 22 },
-      { width: 22 },
-      { width: 22 },
-      { width: 55 }
-    ];
-
-    // =========================================================================
-    // SHEET 5: STEERING ACTIONS & ATTENTION
-    // =========================================================================
-    const ws5 = wb.addWorksheet("Needs Attention", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 4 }]
-    });
-
-    ws5.mergeCells("A2:G2");
-    const naTitle = ws5.getCell("A2");
-    naTitle.value = "STEERING COMMITTEE FOCUS AREAS & ACTION RECOMMENDATIONS";
-    naTitle.font = { name: "Segoe UI", size: 13, bold: true, color: { argb: "FFFFFF" } };
-    naTitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "E65100" } };
-    naTitle.alignment = { vertical: "middle", indent: 1 };
-    ws5.getRow(2).height = 30;
-
-    const naThRow = ws5.getRow(4);
-    naThRow.values = [
-      "Action ID",
-      "Focus Category",
-      "Severity",
-      "Security Health Status",
-      "Observed Issue",
-      "Business Impact",
-      "Prescribed Action Recommendation"
-    ];
-    naThRow.height = 26;
-    naThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c, "0F172A");
-    });
-    naThRow.getCell(5).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    naThRow.getCell(6).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    naThRow.getCell(7).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    (data.needsAttention || []).forEach((na, idx) => {
-      const rNum = 5 + idx;
-      const row = ws5.getRow(rNum);
-      row.values = [
-        na.id || `PRIORITY-${idx + 1}`,
-        na.title || na.category,
-        na.severity || "MEDIUM",
-        na.healthStatus || "Weak",
-        na.issue,
-        na.impact,
-        na.recommendation
-      ];
-      row.height = 32;
-      const rowBg = idx % 2 === 1 ? "F8FAFC" : "FFFFFF";
-
-      row.eachCell((c) => {
-        c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-        c.font = { name: "Segoe UI", size: 10, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-
-      row.getCell(1).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(1).font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "E65100" } };
-
-      const cSev = row.getCell(3);
-      styleStatusCell(cSev, na.severity);
-
-      const cHealth = row.getCell(4);
-      styleStatusCell(cHealth, na.healthStatus);
-
-      row.getCell(5).alignment = { vertical: "middle", wrapText: true, indent: 1 };
-      row.getCell(6).alignment = { vertical: "middle", wrapText: true, indent: 1 };
-      row.getCell(7).alignment = { vertical: "middle", wrapText: true, indent: 1 };
-      row.getCell(7).font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "0F172A" } };
-    });
-
-    ws5.columns = [
-      { width: 16 },
-      { width: 28 },
-      { width: 16 },
-      { width: 22 },
-      { width: 38 },
-      { width: 38 },
-      { width: 50 }
-    ];
-
-    // =========================================================================
-    // SHEET 6: SURVEY EMPIRICAL RESULTS (n=2, Nov 4, 2026)
-    // =========================================================================
-    const ws6 = wb.addWorksheet("Survey Results", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 4 }]
-    });
-
-    ws6.mergeCells("A2:G2");
-    const surTitle = ws6.getCell("A2");
-    surTitle.value = "PRM POST-IMPLEMENTATION SURVEY EMPIRICAL RESULTS (n=2, Nov 4, 2026)";
-    surTitle.font = { name: "Segoe UI", size: 13, bold: true, color: { argb: "FFFFFF" } };
-    surTitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "E65100" } };
-    surTitle.alignment = { vertical: "middle", indent: 1 };
-    ws6.getRow(2).height = 30;
-
-    ws6.mergeCells("A3:G3");
-    const surSub = ws6.getCell("A3");
-    surSub.value =
-      "One PRM Site Owner & One Site Member • Directional feedback on 1–5 Agreement scale (Floor: 3.0, Target: 4.0)";
-    surSub.font = { name: "Segoe UI", size: 9.5, italic: true, color: { argb: "475569" } };
-    surSub.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF7ED" } };
-    surSub.alignment = { vertical: "middle", indent: 1 };
-    ws6.getRow(3).height = 20;
-
-    const surThRow = ws6.getRow(4);
-    surThRow.values = [
-      "Domain",
-      "Survey Question (Exact Wording)",
-      "Benefit Link",
-      "Site Owner",
-      "Site Member",
-      "Mean (1–5)",
-      "Floor Status"
-    ];
-    surThRow.height = 26;
-    surThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "FFFFFF" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c, "0F172A");
-    });
-    surThRow.getCell(2).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    const defaultSurveyQuestions = [
-      [
-        "Site ownership",
-        "I feel confident managing access and permissions for the SharePoint site.",
-        "B2; B8",
-        4,
-        "-",
-        4.0,
-        "On Target"
-      ],
-      [
-        "Site ownership",
-        "I feel confident maintaining the site’s document organization and metadata.",
-        "B7; B8",
-        5,
-        "-",
-        5.0,
-        "Above Target"
-      ],
-      [
-        "Support confidence",
-        "I know where to go for help when I cannot resolve a SharePoint issue myself.",
-        "B3; B8",
-        4,
-        "-",
-        4.0,
-        "On Target"
-      ],
-      [
-        "Findability",
-        "It is easier to find the documents and information I need.",
-        "B5",
-        3,
-        4,
-        3.5,
-        "Above Floor (3.0)"
-      ],
-      [
-        "Storage clarity",
-        "It is clear to me where documents should be stored.",
-        "B7; B8",
-        5,
-        4,
-        4.5,
-        "Above Target"
-      ],
-      [
-        "Organization",
-        "Documents are better organized than they were before.",
-        "B7",
-        3,
-        4,
-        3.5,
-        "Above Floor (3.0)"
-      ],
-      [
-        "Metadata effectiveness",
-        "Using metadata makes it easier to organize and find documents.",
-        "B5; B7",
-        4,
-        4,
-        4.0,
-        "On Target"
-      ],
-      [
-        "Version control",
-        "It is easier to identify and work with the correct version of a document.",
-        "B1; B5",
-        5,
-        4,
-        4.5,
-        "Above Target"
-      ],
-      [
-        "Collaboration",
-        "It is easier to share and collaborate on documents with others.",
-        "B1; B6",
-        4,
-        4,
-        4.0,
-        "On Target"
-      ],
-      [
-        "Secure access",
-        "I am confident that sensitive information is only accessible to the right people.",
-        "B2",
-        5,
-        4,
-        4.5,
-        "Above Target"
-      ],
-      [
-        "Remote work",
-        "The new SharePoint site has made my day-to-day work easier both in-office and while working off-site.",
-        "B4; B6",
-        3,
-        4,
-        3.5,
-        "Above Floor (3.0)"
-      ],
-      [
-        "Communications",
-        "I received the information I needed at the right time during the transition.",
-        "B8",
-        4,
-        4,
-        4.0,
-        "On Target"
-      ],
-      [
-        "Training",
-        "The training prepared me to use the new SharePoint site effectively.",
-        "B8",
-        5,
-        4,
-        4.5,
-        "Above Target"
-      ],
-      [
-        "Support",
-        "I knew where to go for help or support when I needed it.",
-        "B3; B8",
-        5,
-        4,
-        4.5,
-        "Above Target"
-      ],
-      [
-        "Engagement",
-        "I had opportunities to provide input during the design through to transition.",
-        "B8",
-        5,
-        4,
-        4.5,
-        "Above Target"
-      ],
-      [
-        "Client needs",
-        "The project team understood our department’s needs and concerns.",
-        "B8",
-        5,
-        4,
-        4.5,
-        "Above Target"
-      ]
-    ];
-
-    const surveyQuestions =
-      Array.isArray(data.surveyQuestions) && data.surveyQuestions.length > 0
-        ? data.surveyQuestions.map((sq) => [
-            sq.domain || "General",
-            sq.question || "",
-            sq.benefitLink || "B8",
-            sq.siteOwnerScore ?? "-",
-            sq.siteMemberScore ?? "-",
-            Number(sq.meanScore) || 4.0,
-            sq.floorStatus || "On Target"
-          ])
-        : defaultSurveyQuestions;
-
-    surveyQuestions.forEach((sq, idx) => {
-      const rNum = 5 + idx;
-      const row = ws6.getRow(rNum);
-      row.values = [sq[0], sq[1], sq[2], sq[3], sq[4], sq[5], sq[6]];
-      row.height = 22;
-      const rowBg = idx % 2 === 1 ? "F8FAFC" : "FFFFFF";
-
-      row.eachCell((c) => {
-        c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-        c.font = { name: "Segoe UI", size: 9.5, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-
-      row.getCell(1).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(2).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(3).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(4).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(5).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(6).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(6).font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "E65100" } };
-
-      const cStat = row.getCell(7);
-      styleStatusCell(cStat, sq[6]);
-    });
-
-    // Site Owner Qualitative Feedback Callout Box
-    const qualStartRow = 5 + surveyQuestions.length + 1;
-    ws6.mergeCells(`A${qualStartRow}:G${qualStartRow}`);
-    const qHeader = ws6.getCell(`A${qualStartRow}`);
-    qHeader.value = "QUALITATIVE SITE OWNER USER OBSERVATIONS & ACTION CONTEXT";
-    qHeader.font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "FFFFFF" } };
-    qHeader.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "1E293B" } };
-    qHeader.alignment = { vertical: "middle", indent: 1 };
-    ws6.getRow(qualStartRow).height = 24;
-
-    const qualRows = [
-      [
-        "What improved most",
-        "Metadata has made it much easier to find documents related to a specific access to information request.",
-        "Validation",
-        "PRM Site Owner (Consent: Named)",
-        "",
-        "",
-        ""
-      ],
-      [
-        "What remains difficult",
-        "I still need to learn how to sync my OneDrive with our SP site so I don't need to manually upload documents.",
-        "Action Needed",
-        "Root cause for v2/final/draft filename increase (468 ➔ 607)",
-        "",
-        "",
-        ""
-      ],
-      [
-        "General observation",
-        "Because our N drive was well organized already, the main benefit of moving to SharePoint is improved search.",
-        "Context",
-        "M365 Enterprise search provides greatest user value",
-        "",
-        "",
-        ""
-      ]
-    ];
-
-    qualRows.forEach((qr, idx) => {
-      const rNum = qualStartRow + 1 + idx;
-      const row = ws6.getRow(rNum);
-      row.values = [qr[0], qr[1], qr[2], qr[3], "", "", ""];
-      ws6.mergeCells(`B${rNum}:C${rNum}`);
-      ws6.mergeCells(`D${rNum}:G${rNum}`);
-      row.height = 24;
-
-      row.eachCell((c) => {
-        c.fill = {
-          type: "pattern",
-          pattern: "solid",
-          fgColor: { argb: idx === 1 ? "FFF7ED" : "FFFFFF" }
-        };
-        c.font = { name: "Segoe UI", size: 9.5, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-
-      row.getCell(1).font = {
-        name: "Segoe UI",
-        size: 9.5,
-        bold: true,
-        color: { argb: idx === 1 ? "D84315" : "0F172A" }
-      };
-      row.getCell(1).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(2).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(4).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(4).font = { name: "Segoe UI", size: 9, italic: true, color: { argb: "475569" } };
-    });
-
-    ws6.columns = [
-      { width: 22 },
-      { width: 55 },
-      { width: 14 },
-      { width: 14 },
-      { width: 14 },
-      { width: 14 },
-      { width: 20 }
-    ];
-
-    // =========================================================================
-    // SHEET 7: M365 TECHNICAL AUDIT (Nov 5, 2026)
-    // =========================================================================
-    const ws7 = wb.addWorksheet("Technical M365 Audit", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 4 }]
-    });
-
-    ws7.mergeCells("A2:F2");
-    const techTitle = ws7.getCell("A2");
-    techTitle.value = "PRM SHAREPOINT & MICROSOFT 365 TECHNICAL AUDIT (Nov 5, 2026)";
-    techTitle.font = { name: "Segoe UI", size: 13, bold: true, color: { argb: "FFFFFF" } };
-    techTitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "E65100" } };
-    techTitle.alignment = { vertical: "middle", indent: 1 };
-    ws7.getRow(2).height = 30;
-
-    const techThRow = ws7.getRow(4);
-    techThRow.values = [
-      "Technical Metric Dimension",
-      "Pre-Migration Baseline",
-      "Post-Migration Current",
-      "Variance / Change",
-      "Target Goal",
-      "Technical Governance Finding"
-    ];
-    techThRow.height = 26;
-    techThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "FFFFFF" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c, "0F172A");
-    });
-    techThRow.getCell(1).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    techThRow.getCell(6).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    const techAuditData = [
-      [
-        "Folder Architecture (Total Folders)",
-        541,
-        44,
-        "-91.9%",
-        "Significant reduction",
-        "Navigation hierarchy collapsed from 8 levels to 2; zero path length errors."
-      ],
-      [
-        "Maximum Folder Depth",
-        8,
-        2,
-        "-75.0%",
-        "<= 3 levels",
-        "Achieved optimal flat modern SharePoint structure."
-      ],
-      [
-        "ROT Files (Redundant, Obsolete, Trivial)",
-        2175,
-        1300,
-        "-40.2%",
-        "50% reduction",
-        "1,300 files remain in shared storage; secondary archiving phase in progress."
-      ],
-      [
-        "Cloud Storage Footprint",
-        "3.90 GB",
-        "3.31 GB",
-        "-15.1%",
-        "20% reduction",
-        "Storage footprint decreased by 0.59 GB; ongoing cleanup to reach 20%."
-      ],
-      [
-        "Version-Token Filenames ('v2/final/draft')",
-        468,
-        607,
-        "+29.7%",
-        "0% growth",
-        "Habitual naming under watch; OneDrive sync coaching clinics scheduled to stop manual uploads."
-      ],
-      [
-        "Duplicate File Sprawl",
-        117,
-        49,
-        "-58.1%",
-        "Substantial reduction",
-        "Duplicate information footprint reduced by more than half."
-      ],
-      [
-        "Generic / Ambiguous Filenames",
-        347,
-        41,
-        "-88.2%",
-        "< 50 files",
-        "High findability; document titles now conform to naming standard."
-      ],
-      [
-        "Unlabelled Sensitive Documents",
-        205,
-        205,
-        "0% labelled",
-        "100% labelled",
-        "Purview retention and sensitivity labels require automated policy deployment."
-      ],
-      [
-        "'Everyone' Open Sharing Grants",
-        0,
-        0,
-        "0 grants",
-        "0 grants",
-        "Strict boundary maintained; zero unintended external access grants."
-      ],
-      [
-        "Folder-Level Permission Exceptions",
-        0,
-        0,
-        "0 exceptions",
-        "0 exceptions",
-        "Clean site-level permission inheritance preventing privilege drift."
-      ]
-    ];
-
-    techAuditData.forEach((ta, idx) => {
-      const rNum = 5 + idx;
-      const row = ws7.getRow(rNum);
-      row.values = [ta[0], ta[1], ta[2], ta[3], ta[4], ta[5]];
-      row.height = 23;
-      const rowBg = idx % 2 === 1 ? "F8FAFC" : "FFFFFF";
-
-      row.eachCell((c) => {
-        c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: rowBg } };
-        c.font = { name: "Segoe UI", size: 9.5, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-
-      row.getCell(1).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(2).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(3).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(3).font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "0F172A" } };
-      row.getCell(4).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(4).font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "E65100" } };
-      row.getCell(5).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(6).alignment = { vertical: "middle", indent: 1 };
-    });
-
-    ws7.columns = [
-      { width: 34 },
-      { width: 22 },
-      { width: 22 },
-      { width: 20 },
-      { width: 22 },
-      { width: 55 }
-    ];
-
-    // =========================================================================
-    // SHEET 8: GOVERNANCE, SCORING METHODOLOGY & RAG THRESHOLDS
-    // =========================================================================
-    const ws8 = wb.addWorksheet("RAG Thresholds & Governance", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 4 }]
-    });
-
-    ws8.mergeCells("A2:F2");
-    const govTitle = ws8.getCell("A2");
-    govTitle.value = "CENTRALIZED GOVERNANCE CONFIGURATION, SCORING METHODOLOGY & RAG THRESHOLDS";
-    govTitle.font = { name: "Segoe UI", size: 12.5, bold: true, color: { argb: "FFFFFF" } };
-    govTitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F15A22" } };
-    govTitle.alignment = { vertical: "middle", indent: 1 };
-    ws8.getRow(2).height = 30;
-
-    // SECTION 1: 1-5 SCORING METHODOLOGY
-    ws8.mergeCells("A4:F4");
-    const mHead = ws8.getCell("A4");
-    mHead.value = "1. 1–5 MATURITY & SCORING METHODOLOGY SPECIFICATION";
-    mHead.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-    mHead.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-    mHead.alignment = { vertical: "middle", indent: 1 };
-    ws8.getRow(4).height = 24;
-
-    const mThRow = ws8.getRow(5);
-    mThRow.values = [
-      "Level",
-      "Maturity Stage Label",
-      "Detailed Operational Definition & Institutional Meaning",
-      "Benchmark Range",
-      "Theme Color",
-      ""
-    ];
-    mThRow.height = 24;
-    mThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F1F5F9" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c);
-    });
-    mThRow.getCell(2).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    mThRow.getCell(3).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    const scoreDefs = data.governanceConfig?.scoringMethodology || [
-      {
-        level: 1,
-        label: "Critical Gap",
-        description: "Not started, severe adoption resistance, or compliance failure (<2.0)",
-        color: "#D9534F"
-      },
-      {
-        level: 2,
-        label: "Emerging / Ad-hoc",
-        description:
-          "Early pilot adoption; manual processes persist; user coaching needed (2.0 - 2.9)",
-        color: "#F29705"
-      },
-      {
-        level: 3,
-        label: "Established (Floor Met)",
-        description: "Acceptable baseline operating floor; core functions in place (3.0 - 3.4)",
-        color: "#FCB511"
-      },
-      {
-        level: 4,
-        label: "Advanced (Target Met)",
-        description: "Target realized; consistent modern habits; strong compliance (3.5 - 4.4)",
-        color: "#1E824C"
-      },
-      {
-        level: 5,
-        label: "Optimized / Exceeding",
-        description:
-          "Full institutional maturity; automated policies active; max efficiency (4.5 - 5.0)",
-        color: "#155724"
-      }
-    ];
-
-    scoreDefs.forEach((sd, idx) => {
-      const rNum = 6 + idx;
-      const row = ws8.getRow(rNum);
-      const range =
-        sd.level === 1
-          ? "< 2.0"
-          : sd.level === 2
-            ? "2.0 – 2.9"
-            : sd.level === 3
-              ? "3.0 – 3.4"
-              : sd.level === 4
-                ? "3.5 – 4.4"
-                : "4.5 – 5.0";
-      row.values = [`Level ${sd.level}`, sd.label, sd.description, range, sd.color || "", ""];
-      ws8.mergeCells(`C${rNum}:D${rNum}`);
-      row.height = 22;
-      row.eachCell((c) => {
-        c.fill = {
-          type: "pattern",
-          pattern: "solid",
-          fgColor: { argb: idx % 2 === 1 ? "F8FAFC" : "FFFFFF" }
-        };
-        c.font = { name: "Segoe UI", size: 9.5, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-      row.getCell(1).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(1).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      row.getCell(2).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(2).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      row.getCell(3).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(5).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(5).font = { name: "Segoe UI", size: 9, bold: true, color: { argb: "475569" } };
-    });
-
-    // SECTION 2: RAG PERFORMANCE THRESHOLDS
-    const threshStartRow = 12;
-    ws8.mergeCells(`A${threshStartRow}:F${threshStartRow}`);
-    const tHead = ws8.getCell(`A${threshStartRow}`);
-    tHead.value = "2. RAG PERFORMANCE THRESHOLDS & TECHNICAL TARGETS (SUPERADMIN CONFIGURABLE)";
-    tHead.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-    tHead.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-    tHead.alignment = { vertical: "middle", indent: 1 };
-    ws8.getRow(threshStartRow).height = 24;
-
-    const tThRow = ws8.getRow(threshStartRow + 1);
-    tThRow.values = [
-      "Governance Dimension",
-      "Green (On Track)",
-      "Amber (Monitor)",
-      "Red (Needs Attention)",
-      "Current Realized Value",
-      "Steering Verification Status"
-    ];
-    tThRow.height = 24;
-    tThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F1F5F9" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c);
-    });
-    tThRow.getCell(1).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    const thresholdsList = data.governanceConfig?.thresholds || [
-      {
-        title: "Driver Performance (/5.0)",
-        greenCondition: "Score >= 4.0",
-        amberCondition: "Score 3.5 - 3.9",
-        redCondition: "Score < 3.5",
-        currentValue: "3.9 / 5.0 Mean"
-      },
-      {
-        title: "Survey Question Mean (/5.0)",
-        greenCondition: "Mean >= 4.0 (Above Target)",
-        amberCondition: "Mean 3.0 - 3.9 (Above Floor)",
-        redCondition: "Mean < 3.0 (Below Floor)",
-        currentValue: "4.1 / 5.0 Average"
-      },
-      {
-        title: "Folder Architecture Hygiene",
-        greenCondition: "Reduction >= 80%",
-        amberCondition: "Reduction 50% - 79%",
-        redCondition: "Reduction < 50%",
-        currentValue: "91.9% Reduction"
-      },
-      {
-        title: "Duplicate File Hygiene",
-        greenCondition: "Reduction >= 50%",
-        amberCondition: "Reduction 25% - 49%",
-        redCondition: "Reduction < 25%",
-        currentValue: "58.1% Reduction"
-      },
-      {
-        title: "Open Access ('Everyone') Grants",
-        greenCondition: "0 Grants (Zero Trust)",
-        amberCondition: "1 - 5 Grants with review",
-        redCondition: "> 5 Unapproved Grants",
-        currentValue: "0 Grants"
-      },
-      {
-        title: "Staff Training Enablement",
-        greenCondition: "100% Completed",
-        amberCondition: "80% - 99% Completed",
-        redCondition: "< 80% Completed",
-        currentValue: "100% Completed"
-      },
-      {
-        title: "Purview Retention & Labelling",
-        greenCondition: ">= 90% Labelled",
-        amberCondition: "50% - 89% Labelled",
-        redCondition: "< 50% Labelled",
-        currentValue: "0% Labelled (RED)"
-      }
-    ];
-
-    thresholdsList.forEach((th, idx) => {
-      const rNum = threshStartRow + 2 + idx;
-      const row = ws8.getRow(rNum);
-      const isRed =
-        (th.currentValue || "").toUpperCase().includes("RED") ||
-        (th.currentValue || "").includes("0%");
-      const statusNote = isRed ? "Remediation Required (Priority 1)" : "Benchmark Satisfied";
-      row.values = [
-        th.title,
-        th.greenCondition,
-        th.amberCondition,
-        th.redCondition,
-        th.currentValue,
-        statusNote
-      ];
-      row.height = 22;
-      row.eachCell((c) => {
-        c.fill = {
-          type: "pattern",
-          pattern: "solid",
-          fgColor: { argb: idx % 2 === 1 ? "F8FAFC" : "FFFFFF" }
-        };
-        c.font = { name: "Segoe UI", size: 9.5, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-      row.getCell(1).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(1).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      row.getCell(2).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(2).font = { name: "Segoe UI", size: 9.5, color: { argb: "1E824C" } };
-      row.getCell(3).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(3).font = { name: "Segoe UI", size: 9.5, color: { argb: "D97706" } };
-      row.getCell(4).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(4).font = { name: "Segoe UI", size: 9.5, color: { argb: "DC2626" } };
-      row.getCell(5).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(5).font = {
-        name: "Segoe UI",
-        size: 9.5,
-        bold: true,
-        color: { argb: isRed ? "DC2626" : "0F172A" }
-      };
-      row.getCell(6).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(6).font = {
-        name: "Segoe UI",
-        size: 9,
-        italic: true,
-        color: { argb: isRed ? "DC2626" : "475569" }
-      };
-    });
-
-    // SECTION 3: FORMULA & REALIZATION INDEX SPECIFICATION
-    const formStartRow = threshStartRow + 3 + thresholdsList.length;
-    ws8.mergeCells(`A${formStartRow}:F${formStartRow}`);
-    const fHead = ws8.getCell(`A${formStartRow}`);
-    fHead.value = "3. REALIZATION INDEX MATHEMATICAL FORMULA SPECIFICATION";
-    fHead.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-    fHead.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-    fHead.alignment = { vertical: "middle", indent: 1 };
-    ws8.getRow(formStartRow).height = 24;
-
-    const formRows = [
-      [
-        "Arithmetic Mean Program Score (/5.0)",
-        "= SUM(Scorecard B1:B9) / 9 = 35.3 / 9 = 3.922 ➔ 3.9 / 5.0",
-        "Core Headline Score",
-        "Unweighted composite across 9 drivers"
-      ],
-      [
-        "Realization Percentage Index (%)",
-        "= (Program Score / Scale Max 5.0) * 100% = (3.922 / 5.0) * 100% = 78.44% ➔ 78%",
-        "Normalized %",
-        "Allows direct cross-program benchmarking across LDR"
-      ],
-      [
-        "Health Status Determination",
-        "Composite evaluation across 4 pillars (Delivery, Adoption, Benefits, Risk) + active threshold rules",
-        "Multi-Dimensional",
-        "Ensures high average cannot mask critical compliance gaps"
-      ]
-    ];
-
-    formRows.forEach((fr, idx) => {
-      const rNum = formStartRow + 1 + idx;
-      const row = ws8.getRow(rNum);
-      row.values = [fr[0], fr[1], fr[2], fr[3], "", ""];
-      ws8.mergeCells(`B${rNum}:D${rNum}`);
-      ws8.mergeCells(`E${rNum}:F${rNum}`);
-      row.height = 23;
-      row.eachCell((c) => {
-        c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF" } };
-        c.font = { name: "Segoe UI", size: 9.5, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-      row.getCell(1).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(1).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      row.getCell(2).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(2).font = { name: "Consolas", size: 9.5, color: { argb: "1E293B" } };
-      row.getCell(5).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(5).font = { name: "Segoe UI", size: 9, italic: true, color: { argb: "64748B" } };
-    });
-
-    ws8.columns = [
-      { width: 32 },
-      { width: 30 },
-      { width: 28 },
-      { width: 26 },
-      { width: 24 },
-      { width: 36 }
-    ];
-
-    // =========================================================================
-    // SHEET 9: BENEFITS MAP & STRATEGIC PRIORITY ROLL-UP
-    // =========================================================================
-    const ws9 = wb.addWorksheet("Benefits Map & Alignment", {
-      views: [{ showGridLines: true, state: "frozen", ySplit: 4 }]
-    });
-
-    ws9.mergeCells("A2:E2");
-    const bmTitle = ws9.getCell("A2");
-    bmTitle.value = "BENEFITS MAP — REVISED LANGARA STRATEGIC ALIGNMENT & PRIORITY ROLL-UP";
-    bmTitle.font = { name: "Segoe UI", size: 12.5, bold: true, color: { argb: "FFFFFF" } };
-    bmTitle.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F15A22" } };
-    bmTitle.alignment = { vertical: "middle", indent: 1 };
-    ws9.getRow(2).height = 30;
-
-    // Roll-up Summary Table
-    ws9.mergeCells("A4:E4");
-    const prHead = ws9.getCell("A4");
-    prHead.value =
-      "1. STRATEGIC PRIORITY ROLL-UP FOR DIAL GRAPHIC (PRIMARY ALIGNMENT — NO DOUBLE COUNTING)";
-    prHead.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-    prHead.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-    prHead.alignment = { vertical: "middle", indent: 1 };
-    ws9.getRow(4).height = 24;
-
-    const prThRow = ws9.getRow(5);
-    prThRow.values = [
-      "Langara Strategic Priority",
-      "Mapped Benefit Drivers",
-      "Total Points",
-      "Average Score (/ 5.0)",
-      "Realization %"
-    ];
-    prThRow.height = 24;
-    prThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F1F5F9" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c);
-    });
-    prThRow.getCell(1).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    const drivers = data.scorecard || [];
-    const calcPriorityGroup = (prioName, fallbackIds, fallbackTot, fallbackAvg) => {
-      const matched = drivers.filter(
-        (d) => (d.strategicPriority || "").toLowerCase() === prioName.toLowerCase()
-      );
-      if (matched.length > 0) {
-        const tot = matched.reduce((acc, d) => acc + (Number(d.score) || 0), 0);
-        const avg = tot / matched.length;
-        return {
-          priority: prioName,
-          driversText: `${matched.map((m) => m.driverId).join(", ")} (${matched.length} benefits)`,
-          totalText: `${tot.toFixed(1)} / ${(matched.length * 5).toFixed(1)}`,
-          avgText: `${avg.toFixed(1)} / 5.0`,
-          pctText: `${Math.round((avg / 5.0) * 100)}%`
+    const data = hydrateRecordWithRagAndProjects(rawData);
+
+    // Support site-specific Excel export when projectId/siteId are provided
+    let exportData = data;
+    const { projectId, siteId } = req.query;
+    if (projectId || siteId) {
+      const targetProj = (data.projects || []).find((p) => !projectId || p.projectId === projectId);
+      const targetSite = (targetProj?.sites || []).find((s) => !siteId || s.siteId === siteId);
+      if (targetSite) {
+        exportData = {
+          ...data,
+          businessUnit: targetSite.siteName || data.businessUnit,
+          scorecard: targetSite.scorecard || data.scorecard,
+          ragSummary: targetSite.ragSummary || data.ragSummary,
+          siteOverrideRag: targetSite.overrideRag || "Auto",
+          siteOverrideReason: targetSite.overrideReason || ""
         };
       }
-      return {
-        priority: prioName,
-        driversText: `${fallbackIds.join(", ")} (${fallbackIds.length} benefits)`,
-        totalText: `${fallbackTot.toFixed(1)} / ${(fallbackIds.length * 5).toFixed(1)}`,
-        avgText: `${fallbackAvg.toFixed(1)} / 5.0`,
-        pctText: `${Math.round((fallbackAvg / 5.0) * 100)}%`
-      };
-    };
+    }
 
-    const priorityRollups = [
-      calcPriorityGroup("Human Capacity", ["B1", "B4", "B6", "B8"], 16.0, 4.0),
-      calcPriorityGroup("Technology Utilization", ["B2", "B5", "B7"], 11.4, 3.8),
-      calcPriorityGroup("Campus Development", ["B3", "B9"], 7.9, 4.0)
-    ];
-
-    priorityRollups.forEach((pr, idx) => {
-      const rNum = 6 + idx;
-      const row = ws9.getRow(rNum);
-      row.values = [pr.priority, pr.driversText, pr.totalText, pr.avgText, pr.pctText];
-      row.height = 23;
-      row.eachCell((c) => {
-        c.fill = {
-          type: "pattern",
-          pattern: "solid",
-          fgColor: { argb: idx % 2 === 1 ? "F8FAFC" : "FFFFFF" }
-        };
-        c.font = { name: "Segoe UI", size: 9.5, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-      row.getCell(1).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(1).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      row.getCell(2).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(3).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(4).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(4).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "F15A22" } };
-      row.getCell(5).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(5).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "1E824C" } };
-    });
-
-    // Detailed Benefits Map Table
-    ws9.mergeCells("A10:E10");
-    const mapHead = ws9.getCell("A10");
-    mapHead.value = "2. DETAILED BENEFITS MAP — STRATEGIC PRIORITY ALIGNMENT & MEASURABLE KPIS";
-    mapHead.font = { name: "Segoe UI", size: 10.5, bold: true, color: { argb: "FFFFFF" } };
-    mapHead.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "0F172A" } };
-    mapHead.alignment = { vertical: "middle", indent: 1 };
-    ws9.getRow(10).height = 24;
-
-    const mapThRow = ws9.getRow(11);
-    mapThRow.values = [
-      "Supports Strategic Priority of:",
-      "Benefit ID & Name",
-      "PRM Score",
-      "Measurable KPIs",
-      "Operational Verification Evidence"
-    ];
-    mapThRow.height = 24;
-    mapThRow.eachCell((c) => {
-      c.font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F1F5F9" } };
-      c.alignment = { horizontal: "center", vertical: "middle" };
-      applyCellBorder(c);
-    });
-    mapThRow.getCell(1).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    mapThRow.getCell(2).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    mapThRow.getCell(4).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-    mapThRow.getCell(5).alignment = { horizontal: "left", vertical: "middle", indent: 1 };
-
-    const defaultMapOrder = ["B1", "B4", "B6", "B8", "B2", "B5", "B7", "B3", "B9"];
-    const orderedDrivers = defaultMapOrder
-      .map((id) => drivers.find((d) => d.driverId === id))
-      .filter(Boolean);
-
-    orderedDrivers.forEach((d, idx) => {
-      const rNum = 12 + idx;
-      const row = ws9.getRow(rNum);
-      row.values = [
-        d.strategicPriority || "Human Capacity",
-        `${d.driverId} ${d.name}`,
-        (Number(d.score) || 0).toFixed(1),
-        d.measurableKpis || "",
-        d.evidence || ""
-      ];
-      row.height = 28;
-      row.eachCell((c) => {
-        c.fill = {
-          type: "pattern",
-          pattern: "solid",
-          fgColor: { argb: idx % 2 === 1 ? "F8FAFC" : "FFFFFF" }
-        };
-        c.font = { name: "Segoe UI", size: 9.5, color: { argb: "0F172A" } };
-        applyCellBorder(c);
-      });
-      row.getCell(1).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(1).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      row.getCell(2).alignment = { vertical: "middle", indent: 1 };
-      row.getCell(2).font = { name: "Segoe UI", size: 9.5, bold: true, color: { argb: "0F172A" } };
-      row.getCell(3).alignment = { horizontal: "center", vertical: "middle" };
-      row.getCell(3).font = { name: "Segoe UI", size: 10, bold: true, color: { argb: "F15A22" } };
-      row.getCell(4).alignment = { vertical: "middle", indent: 1, wrapText: true };
-      row.getCell(5).alignment = { vertical: "middle", indent: 1, wrapText: true };
-    });
-
-    ws9.columns = [{ width: 28 }, { width: 38 }, { width: 16 }, { width: 52 }, { width: 52 }];
-
-    const buffer = await wb.xlsx.writeBuffer();
+    const buffer = await buildSixTabBenefitsWorkbook(exportData);
 
     res.setHeader(
       "Content-Disposition",
@@ -2426,11 +1085,12 @@ export const exportBenefitsPptx = async (req, res) => {
   try {
     const orgQuery = resolveTenantOrg(req, req.query.orgName);
     const deckType = (req.query.type || "prm").toString().toLowerCase();
-    const data = await findBenefitsDoc(orgQuery, true);
+    const rawData = await findBenefitsDoc(orgQuery, true);
 
-    if (!data) {
+    if (!rawData) {
       return res.status(404).json({ message: "Benefits realization data not found" });
     }
+    const data = hydrateRecordWithRagAndProjects(rawData);
 
     const overallScore = (Number(data.overallScore) || 3.9).toFixed(1);
     const targetScore = (Number(data.targetScore) || 5.0).toFixed(1);
@@ -2457,7 +1117,8 @@ export const exportBenefitsPptx = async (req, res) => {
         // Compute live Strategic Priority roll-up metrics
         const calcPriority = (name, defaultIds) => {
           const matched = drivers.filter((d) => (d.strategicPriority || "").trim() === name);
-          const list = matched.length > 0 ? matched : drivers.filter((d) => defaultIds.includes(d.driverId));
+          const list =
+            matched.length > 0 ? matched : drivers.filter((d) => defaultIds.includes(d.driverId));
           const count = list.length || 1;
           const total = list.reduce((acc, d) => acc + (Number(d.score) || 0), 0);
           const avg = total / count;
@@ -2500,45 +1161,87 @@ export const exportBenefitsPptx = async (req, res) => {
         replaceText("Favorable variance to FY27 baseline budget", pr.forecastSubtext);
 
         // 3. Section Divider
-        replaceText("LCP Program – Progress to Full Realization", pr.realizationSectionTitle);
+        replaceText(
+          "LCP Program – Progress to Full Realization (KPI-Level RAG)",
+          pr.realizationSectionTitle
+        );
 
-        // 4. Four Progress Donut Cards (Live scores, percentages, and dynamic driver lists — positional to prevent collisions)
-        progSlide1 = progSlide1.replace("80% Progress to", `${pHuman.pct}% Progress to`);
-        progSlide1 = progSlide1.replace("76% Progress to", `${pTech.pct}% Progress to`);
-        progSlide1 = progSlide1.replace("79% Progress to", `${pCampus.pct}% Progress to`);
+        // 4. Four KPI-Level RAG Distribution Cards (Green / Amber / Red counts + Grey Excluded — NO out-of-5 averages!)
+        const pRagList = data.priorityRagSummary || [];
+        const pH = pRagList.find((p) => p.priority === "Human Capacity") || {
+          green: 6,
+          amber: 3,
+          red: 0,
+          notQuantified: 0,
+          na: 0,
+          greenPct: 67
+        };
+        const pT = pRagList.find((p) => p.priority === "Technology Utilization") || {
+          green: 7,
+          amber: 0,
+          red: 1,
+          notQuantified: 0,
+          na: 0,
+          greenPct: 88
+        };
+        const pC = pRagList.find((p) => p.priority === "Campus Development") || {
+          green: 4,
+          amber: 0,
+          red: 0,
+          notQuantified: 1,
+          na: 0,
+          greenPct: 100
+        };
+        const oRag = data.ragSummary || {
+          green: 17,
+          amber: 3,
+          red: 1,
+          notQuantified: 1,
+          na: 0,
+          greenPct: 81,
+          effectiveRag: "Green"
+        };
+        const siteCounts = data.programSiteRagCounts || { green: 1, amber: 0, red: 0, total: 1 };
 
-        let fourZeroCount = 0;
-        progSlide1 = progSlide1.replace(/<a:t>4\.0<\/a:t>/g, (match) => {
-          fourZeroCount += 1;
-          if (fourZeroCount === 1) return `<a:t>${escapeXml(pHuman.avg)}</a:t>`;
-          if (fourZeroCount === 2) return `<a:t>${escapeXml(pCampus.avg)}</a:t>`;
-          return match;
-        });
-        progSlide1 = progSlide1.replace("<a:t>3.8</a:t>", `<a:t>${escapeXml(pTech.avg)}</a:t>`);
-        progSlide1 = progSlide1.replace("<a:t>3.9</a:t>", `<a:t>${escapeXml(overallScore)}</a:t>`);
-        progSlide1 = progSlide1.replace("<a:t>78%</a:t>", `<a:t>${realizationPct}%</a:t>`);
+        // Replace live percentages inside the 4 RAG donut rings
+        progSlide1 = progSlide1
+          .replace("<a:t>67%</a:t>", `<a:t>${pH.greenPct}%</a:t>`)
+          .replace("<a:t>88%</a:t>", `<a:t>${pT.greenPct}%</a:t>`)
+          .replace("<a:t>100%</a:t>", `<a:t>${pC.greenPct}%</a:t>`)
+          .replace("<a:t>81%</a:t>", `<a:t>${oRag.greenPct}%</a:t>`);
 
-        // Sync live Benefits Map driver lists into the 3 Strategic Priority cards
-        const formatDriverList = (list) =>
-          list.map((d) => `${d.driverId}  ${d.name}`).join("\n");
-        if (pHuman.list.length > 0) {
-          replaceText(
-            "B1  Collaboration & Productivity\nB4  Remote Work & Mobility\nB6  Streamlined Processes\nB8  Improved Adoption",
-            formatDriverList(pHuman.list)
+        // Replace live G/A/R count lines per card
+        progSlide1 = progSlide1
+          .replace("<a:t>●  6 Green</a:t>", `<a:t>●  ${pH.green} Green</a:t>`)
+          .replace("<a:t>●  3 Amber</a:t>", `<a:t>●  ${pH.amber} Amber</a:t>`)
+          .replace("<a:t>●  0 Red</a:t>", `<a:t>●  ${pH.red} Red</a:t>`)
+          .replace("<a:t>●  7 Green</a:t>", `<a:t>●  ${pT.green} Green</a:t>`)
+          .replace("<a:t>●  0 Amber</a:t>", `<a:t>●  ${pT.amber} Amber</a:t>`)
+          .replace("<a:t>●  1 Red</a:t>", `<a:t>●  ${pT.red} Red</a:t>`)
+          .replace("<a:t>●  4 Green</a:t>", `<a:t>●  ${pC.green} Green</a:t>`)
+          .replace("<a:t>●  0 Amber</a:t>", `<a:t>●  ${pC.amber} Amber</a:t>`)
+          .replace("<a:t>●  0 Red</a:t>", `<a:t>●  ${pC.red} Red</a:t>`)
+          .replace("<a:t>●  17 Green</a:t>", `<a:t>●  ${oRag.green} Green</a:t>`)
+          .replace("<a:t>●  3 Amber</a:t>", `<a:t>●  ${oRag.amber} Amber</a:t>`)
+          .replace("<a:t>●  1 Red</a:t>", `<a:t>●  ${oRag.red} Red</a:t>`);
+
+        // Replace Grey (Excluded) & Site Roll-up notes
+        const hGrey = (pH.notQuantified || 0) + (pH.na || 0);
+        const tGrey = (pT.notQuantified || 0) + (pT.na || 0);
+        const cGrey = (pC.notQuantified || 0) + (pC.na || 0);
+        const oGrey = (oRag.notQuantified || 0) + (oRag.na || 0);
+        progSlide1 = progSlide1
+          .replace("<a:t>0 Grey (Excluded)</a:t>", `<a:t>${hGrey} Grey (Excluded)</a:t>`)
+          .replace("<a:t>0 Grey (Excluded)</a:t>", `<a:t>${tGrey} Grey (Excluded)</a:t>`)
+          .replace("<a:t>1 Grey (Excluded)</a:t>", `<a:t>${cGrey} Grey (Excluded)</a:t>`)
+          .replace(
+            "<a:t>Site RAG: GREEN (1 Grey Excl.)</a:t>",
+            `<a:t>Site RAG: ${escapeXml((oRag.effectiveRag || "Green").toUpperCase())} (${oGrey} Grey Excl.)</a:t>`
+          )
+          .replace(
+            "<a:t>1 Site: 1G • 0A • 0R</a:t>",
+            `<a:t>${siteCounts.total} ${siteCounts.total === 1 ? "Site" : "Sites"}: ${siteCounts.green}G • ${siteCounts.amber}A • ${siteCounts.red}R</a:t>`
           );
-        }
-        if (pTech.list.length > 0) {
-          replaceText(
-            "B2  Data Security & Compliance\nB5  Decision-Making & BI\nB7  Standardization",
-            formatDriverList(pTech.list)
-          );
-        }
-        if (pCampus.list.length > 0) {
-          replaceText(
-            "B3  Simplified IT Management\nB9  Cost Savings",
-            formatDriverList(pCampus.list)
-          );
-        }
 
         // 5. Early Evidence of Organizational Value (4 cards)
         replaceText("Early Evidence of Organizational Value", pr.earlyEvidenceTitle);
@@ -2576,29 +1279,40 @@ export const exportBenefitsPptx = async (req, res) => {
           pr.nextOpportunityText
         );
         replaceText(
-          "Early operational evidence shown; realized financial savings not yet fully quantified.",
+          "Early operational evidence shown; unquantified financial KPIs shown as Grey and excluded from RAG %.",
           pr.footerNote
         );
         const footerRight = `Program Sponsor: ${pr.programSponsor || "Justin Yau"}   |   Program Manager: ${pr.programManager || "Seynabou Diack"}`;
-        replaceText("Program Sponsor: Justin Yau   |   Program Manager: Seynabou Diack", footerRight);
+        replaceText(
+          "Program Sponsor: Justin Yau   |   Program Manager: Seynabou Diack",
+          footerRight
+        );
 
         progZip.file("ppt/slides/slide1.xml", progSlide1);
 
-        // 7. Update native PowerPoint Donut Chart XMLs (chart1..chart4) with live percentages
+        // 7. Update native PowerPoint 3-Slice RAG Donut Charts (chart1..chart4: Green, Amber, Red)
         const chartUpdates = [
-          { file: "ppt/charts/chart1.xml", defPct: 80, pct: pHuman.pct },
-          { file: "ppt/charts/chart2.xml", defPct: 76, pct: pTech.pct },
-          { file: "ppt/charts/chart3.xml", defPct: 79, pct: pCampus.pct },
-          { file: "ppt/charts/chart4.xml", defPct: 78, pct: realizationPct }
+          { file: "ppt/charts/chart1.xml", vals: [pH.green, pH.amber, pH.red] },
+          { file: "ppt/charts/chart2.xml", vals: [pT.green, pT.amber, pT.red] },
+          { file: "ppt/charts/chart3.xml", vals: [pC.green, pC.amber, pC.red] },
+          { file: "ppt/charts/chart4.xml", vals: [oRag.green, oRag.amber, oRag.red] }
         ];
         for (const cu of chartUpdates) {
           let cXml = await progZip.file(cu.file)?.async("string");
           if (cXml) {
-            const defRem = 100 - cu.defPct;
-            const liveRem = Math.max(0, 100 - cu.pct);
-            cXml = cXml
-              .replace(`<c:v>${cu.defPct}</c:v>`, `<c:v>${cu.pct}</c:v>`)
-              .replace(`<c:v>${defRem}</c:v>`, `<c:v>${liveRem}</c:v>`);
+            const [g, a, r] = cu.vals;
+            const safeVals = g + a + r > 0 ? [g, a, r] : [1, 0, 0];
+            cXml = cXml.replace(/<c:val>[\s\S]*?<\/c:val>/, (valBlock) => {
+              let ptIdx = 0;
+              return valBlock.replace(/<c:pt idx="\d+"><c:v>[^<]+<\/c:v><\/c:pt>/g, (m) => {
+                if (ptIdx < 3) {
+                  const rep = `<c:pt idx="${ptIdx}"><c:v>${safeVals[ptIdx]}</c:v></c:pt>`;
+                  ptIdx++;
+                  return rep;
+                }
+                return m;
+              });
+            });
             progZip.file(cu.file, cXml);
           }
         }
@@ -2606,114 +1320,136 @@ export const exportBenefitsPptx = async (req, res) => {
 
       let progSlide2 = await progZip.file("ppt/slides/slide2.xml")?.async("string");
       if (progSlide2) {
-        progSlide2 = progSlide2
-          .replace(
-            /Mean Score: 3\.9 \/ 5\.0/g,
-            `Mean Score: ${escapeXml(overallScore)} / ${escapeXml(targetScore)}`
-          )
-          .replace(/<a:t>78% INDEX<\/a:t>/g, `<a:t>${realizationPct}% INDEX</a:t>`);
+        const s2SiteRag =
+          data.ragSummary ||
+          computeRagSummary(
+            (data.scorecard || []).flatMap((d) => d.kpis || []),
+            data.siteOverrideRag || "Auto"
+          );
+        const s2Grey = (s2SiteRag.notQuantified || 0) + (s2SiteRag.na || 0);
+        const s2Eff = String(s2SiteRag.effectiveRag || "Green").toUpperCase();
+        const s2Subtitle = `Site-Level KPI RAG Scorecard (Drivers B1 – B9)  •  ${s2SiteRag.green}G • ${s2SiteRag.amber}A • ${s2SiteRag.red}R • ${s2Grey} Grey  •  Site RAG: ${s2Eff} (${s2SiteRag.greenPct}% Green)`;
+        progSlide2 = progSlide2.replace(
+          "Site-Level KPI RAG Scorecard (Drivers B1 – B9)  •  30G • 7A • 3R • 1 Grey  •  Site RAG: GREEN (75% Green)",
+          escapeXml(s2Subtitle)
+        );
 
         const templateDrivers = [
           {
             id: "B1",
-            score: "4.2",
-            status: "On Track",
-            ev: "227 active cloud files; 4.5/5 version control survey, 40.2% ROT reduction (2,175 ➔ 1,300 files)."
+            rag: "3G • 1A • 1R",
+            pct: "60%",
+            status: "AMBER",
+            ev: "227 active cloud files; 4.5/5 version control survey; 40.2% ROT reduction (2,175 -> 1,300 files)."
           },
           {
             id: "B2",
-            score: "3.8",
-            status: "Monitor",
+            rag: "4G • 0A • 1R",
+            pct: "80%",
+            status: "GREEN",
             ev: "4.5/5 restricted access confidence; 0 'Everyone' grants; 0% Purview labels (205 files unlabelled)."
           },
           {
             id: "B3",
-            score: "4.0",
-            status: "On Track",
-            ev: "4.5/5 support awareness; 15.1% storage reduction (3.90 ➔ 3.31 GB); 0 path length errors."
+            rag: "3G • 1A • 0R",
+            pct: "75%",
+            status: "GREEN",
+            ev: "4.5/5 support awareness; 15.1% storage reduction (3.90 -> 3.31 GB); 0 path length errors."
           },
           {
             id: "B4",
-            score: "3.6",
-            status: "Monitor",
+            rag: "0G • 1A • 0R",
+            pct: "0%",
+            status: "RED",
             ev: "3.5/5 off-site work ease; OneDrive sync coaching required to replace manual file uploads."
           },
           {
             id: "B5",
-            score: "4.1",
-            status: "On Track",
-            ev: "Single source of truth; folder depth 8 ➔ 2 (-75%), folders 541 ➔ 44 (-91.9%), duplicate files -58.1%."
+            rag: "5G • 1A • 1R",
+            pct: "71%",
+            status: "AMBER",
+            ev: "Single source of truth; folder depth 8 -> 2 (-75%), folders 541 -> 44 (-91.9%), duplicates -58.1%."
           },
           {
             id: "B6",
-            score: "3.7",
-            status: "Progressing",
+            rag: "1G • 1A • 0R",
+            pct: "50%",
+            status: "AMBER",
             ev: "4.0/5 collaboration ease; workflow transition underway across PRM libraries."
           },
           {
             id: "B7",
-            score: "3.5",
-            status: "On Track",
-            ev: "5.0/5 metadata confidence; generic filenames reduced 347 ➔ 41 (-88.2%)."
+            rag: "5G • 1A • 0R",
+            pct: "83%",
+            status: "GREEN",
+            ev: "5.0/5 metadata confidence; generic filenames reduced 347 -> 41 (-88.2%)."
           },
           {
             id: "B8",
-            score: "4.5",
-            status: "On Track",
+            rag: "9G • 0A • 0R",
+            pct: "100%",
+            status: "GREEN",
             ev: "4.5/5 training satisfaction, 4.5/5 team responsiveness; 100% staff training completion (2/2 PRM staff)."
           },
           {
             id: "B9",
-            score: "3.9",
-            status: "Dollar Savings ",
-            ev: "15.1% storage reduction (3.90 ➔ 3.31 GB)"
+            rag: "0G • 1A • 1 Grey",
+            pct: "0%",
+            status: "AMBER",
+            ev: "15.1% storage reduction (3.90 -> 3.31 GB); dollar savings Not Quantified (Grey, excluded from %)."
           }
         ];
 
         if (Array.isArray(data.scorecard)) {
           templateDrivers.forEach((td) => {
             const liveDriver = data.scorecard.find((d) => d.driverId === td.id);
-            if (liveDriver) {
-              const liveScore = (Number(liveDriver.score) || Number(td.score)).toFixed(1);
-              if (liveDriver.evidence && liveDriver.evidence !== td.ev) {
-                progSlide2 = progSlide2.replace(escapeXml(td.ev), escapeXml(liveDriver.evidence));
-                progSlide2 = progSlide2.replace(td.ev, escapeXml(liveDriver.evidence));
-              }
-              const idTag = `<a:t>${td.id}</a:t>`;
-              const idPos = progSlide2.indexOf(idTag);
-              if (idPos !== -1) {
-                const nextRowPos = progSlide2.indexOf("</a:tr>", idPos);
-                if (nextRowPos !== -1) {
-                  let rowXml = progSlide2.substring(idPos, nextRowPos);
-                  rowXml = rowXml.replace(
-                    `<a:t>${td.score}</a:t>`,
-                    `<a:t>${escapeXml(liveScore)}</a:t>`
-                  );
-                  if (td.id !== "B9" && liveDriver.status) {
-                    rowXml = rowXml.replace(
-                      `<a:t>${td.status}</a:t>`,
-                      `<a:t>${escapeXml(liveDriver.status)}</a:t>`
-                    );
-                  }
-                  progSlide2 =
-                    progSlide2.substring(0, idPos) + rowXml + progSlide2.substring(nextRowPos);
+            if (!liveDriver) return;
+            const dRag = computeRagSummary(liveDriver.kpis || [], "Auto");
+            const dGrey = (dRag.notQuantified || 0) + (dRag.na || 0);
+            const liveRagStr =
+              dGrey > 0 && dRag.red === 0
+                ? `${dRag.green}G • ${dRag.amber}A • ${dGrey} Grey`
+                : dGrey > 0
+                  ? `${dRag.green}G • ${dRag.amber}A • ${dRag.red}R • ${dGrey} Grey`
+                  : `${dRag.green}G • ${dRag.amber}A • ${dRag.red}R`;
+            const livePctStr = `${dRag.greenPct}%`;
+            const liveStatusStr = String(dRag.effectiveRag || td.status).toUpperCase();
+
+            const idTag = `<a:t>${td.id}</a:t>`;
+            const idPos = progSlide2.indexOf(idTag);
+            if (idPos !== -1) {
+              const nextRowPos = progSlide2.indexOf("</a:tr>", idPos);
+              if (nextRowPos !== -1) {
+                let rowXml = progSlide2.substring(idPos, nextRowPos);
+                rowXml = rowXml
+                  .replace(`<a:t>${td.rag}</a:t>`, `<a:t>${escapeXml(liveRagStr)}</a:t>`)
+                  .replace(`<a:t>${td.pct}</a:t>`, `<a:t>${escapeXml(livePctStr)}</a:t>`)
+                  .replace(`<a:t>${td.status}</a:t>`, `<a:t>${escapeXml(liveStatusStr)}</a:t>`);
+                if (liveDriver.evidence && liveDriver.evidence !== td.ev) {
+                  rowXml = rowXml.replace(escapeXml(td.ev), escapeXml(liveDriver.evidence));
                 }
+                progSlide2 =
+                  progSlide2.substring(0, idPos) + rowXml + progSlide2.substring(nextRowPos);
               }
             }
           });
         }
 
-        const meanPos = progSlide2.indexOf("<a:t>MEAN</a:t>");
-        if (meanPos !== -1) {
-          const endMeanRow = progSlide2.indexOf("</a:tr>", meanPos);
-          if (endMeanRow !== -1) {
-            let meanRowXml = progSlide2.substring(meanPos, endMeanRow);
-            meanRowXml = meanRowXml.replace(
-              "<a:t>3.9</a:t>",
-              `<a:t>${escapeXml(overallScore)}</a:t>`
-            );
+        // Update bottom SITE summary row
+        const sitePos = progSlide2.indexOf("<a:t>SITE</a:t>");
+        if (sitePos !== -1) {
+          const endSiteRow = progSlide2.indexOf("</a:tr>", sitePos);
+          if (endSiteRow !== -1) {
+            let siteRowXml = progSlide2.substring(sitePos, endSiteRow);
+            siteRowXml = siteRowXml
+              .replace(
+                "<a:t>30G • 7A • 3R</a:t>",
+                `<a:t>${s2SiteRag.green}G • ${s2SiteRag.amber}A • ${s2SiteRag.red}R</a:t>`
+              )
+              .replace("<a:t>75%</a:t>", `<a:t>${s2SiteRag.greenPct}%</a:t>`)
+              .replace("<a:t>GREEN</a:t>", `<a:t>${escapeXml(s2Eff)}</a:t>`);
             progSlide2 =
-              progSlide2.substring(0, meanPos) + meanRowXml + progSlide2.substring(endMeanRow);
+              progSlide2.substring(0, sitePos) + siteRowXml + progSlide2.substring(endSiteRow);
           }
         }
         progZip.file("ppt/slides/slide2.xml", progSlide2);
@@ -2729,7 +1465,10 @@ export const exportBenefitsPptx = async (req, res) => {
           }
         };
 
-        repS3("Reporting Date: November 27, 2026", `Reporting Date: ${pr.reportingDate || "November 27, 2026"}`);
+        repS3(
+          "Reporting Date: November 27, 2026",
+          `Reporting Date: ${pr.reportingDate || "November 27, 2026"}`
+        );
         repS3("Project 1 of 7", `Project ${pr.projectProgress || "1 of 7"}`);
         repS3("5 of 9 in Project 1", pr.newSitesInOperation || "5 of 9 in Project 1");
         repS3(
@@ -2741,17 +1480,57 @@ export const exportBenefitsPptx = async (req, res) => {
           `Program Sponsor: ${pr.programSponsor || "Justin Yau"}   |   Program Manager: ${pr.programManager || "Seynabou Diack"}`
         );
 
-        // Update B1-B9 Benefits Map scores & strategic priorities per row
+        // Update B1-B9 Benefits Map KPI RAG counts & strategic priorities per row
         const s3Drivers = [
-          { id: "B1", label: "B1  Improved collaboration and productivity", score: "4.2", prio: "Human Capacity" },
-          { id: "B4", label: "B4  Enable remote work and mobility", score: "3.6", prio: "Human Capacity" },
-          { id: "B6", label: "B6  Streamlined processes", score: "3.7", prio: "Human Capacity" },
-          { id: "B8", label: "B8  Improved adoption", score: "4.5", prio: "Human Capacity" },
-          { id: "B2", label: "B2  Enhanced data security and compliance", score: "3.8", prio: "Technology Utilization" },
-          { id: "B5", label: "B5  Improved decision-making &amp; BI", score: "4.1", prio: "Technology Utilization" },
-          { id: "B7", label: "B7  Standardization", score: "3.5", prio: "Technology Utilization" },
-          { id: "B3", label: "B3  Simplified IT management", score: "4.0", prio: "Campus Development" },
-          { id: "B9", label: "B9  Cost savings", score: "3.9", prio: "Campus Development" }
+          {
+            id: "B1",
+            label: "B1  Improved collaboration and productivity",
+            rag: "3G • 1A • 1R",
+            prio: "Human Capacity"
+          },
+          {
+            id: "B4",
+            label: "B4  Enable remote work and mobility",
+            rag: "0G • 1A • 0R",
+            prio: "Human Capacity"
+          },
+          {
+            id: "B6",
+            label: "B6  Streamlined processes",
+            rag: "1G • 1A • 0R",
+            prio: "Human Capacity"
+          },
+          { id: "B8", label: "B8  Improved adoption", rag: "9G • 0A • 0R", prio: "Human Capacity" },
+          {
+            id: "B2",
+            label: "B2  Enhanced data security and compliance",
+            rag: "4G • 0A • 1R",
+            prio: "Technology Utilization"
+          },
+          {
+            id: "B5",
+            label: "B5  Improved decision-making &amp; BI",
+            rag: "5G • 1A • 1R",
+            prio: "Technology Utilization"
+          },
+          {
+            id: "B7",
+            label: "B7  Standardization",
+            rag: "5G • 1A • 0R",
+            prio: "Technology Utilization"
+          },
+          {
+            id: "B3",
+            label: "B3  Simplified IT management",
+            rag: "3G • 1A • 0R",
+            prio: "Campus Development"
+          },
+          {
+            id: "B9",
+            label: "B9  Cost savings",
+            rag: "0G • 1A • 1 Grey",
+            prio: "Campus Development"
+          }
         ];
         if (Array.isArray(data.scorecard)) {
           s3Drivers.forEach((td) => {
@@ -2763,10 +1542,20 @@ export const exportBenefitsPptx = async (req, res) => {
             const rowEnd = progSlide3.indexOf("</a:tr>", pos);
             if (rowStart === -1 || rowEnd === -1) return;
             let rowXml = progSlide3.substring(rowStart, rowEnd);
-            const liveScore = (Number(live.score) || Number(td.score)).toFixed(1);
-            rowXml = rowXml.replace(`<a:t>${td.score}</a:t>`, `<a:t>${escapeXml(liveScore)}</a:t>`);
+            const drvRag = computeRagSummary(live.kpis || [], "Auto");
+            const greyCount = (drvRag.notQuantified || 0) + (drvRag.na || 0);
+            const liveRagText =
+              greyCount > 0 && drvRag.red === 0
+                ? `${drvRag.green}G • ${drvRag.amber}A • ${greyCount} Grey`
+                : greyCount > 0
+                  ? `${drvRag.green}G • ${drvRag.amber}A • ${drvRag.red}R • ${greyCount} Grey`
+                  : `${drvRag.green}G • ${drvRag.amber}A • ${drvRag.red}R`;
+            rowXml = rowXml.replace(`<a:t>${td.rag}</a:t>`, `<a:t>${escapeXml(liveRagText)}</a:t>`);
             if (live.strategicPriority && live.strategicPriority !== td.prio) {
-              rowXml = rowXml.replace(`<a:t>${td.prio}</a:t>`, `<a:t>${escapeXml(live.strategicPriority)}</a:t>`);
+              rowXml = rowXml.replace(
+                `<a:t>${td.prio}</a:t>`,
+                `<a:t>${escapeXml(live.strategicPriority)}</a:t>`
+              );
             }
             progSlide3 = progSlide3.substring(0, rowStart) + rowXml + progSlide3.substring(rowEnd);
           });
@@ -2774,9 +1563,30 @@ export const exportBenefitsPptx = async (req, res) => {
 
         // Update FY27 Budget rows dynamically
         const defBudget = [
-          { fundType: "Operating (FY27)", baseline: "$9,352", ytd: "$7,862", etc: "$1,490", eac: "$9,352", variance: "0%" },
-          { fundType: "Capital (FY27)", baseline: "$1,481,566", ytd: "$604,571", etc: "$763,194", eac: "$1,367,765", variance: "8%" },
-          { fundType: "TOTAL", baseline: "$1,490,918", ytd: "$612,433", etc: "$764,684", eac: "$1,377,117", variance: "8%" }
+          {
+            fundType: "Operating (FY27)",
+            baseline: "$9,352",
+            ytd: "$7,862",
+            etc: "$1,490",
+            eac: "$9,352",
+            variance: "0%"
+          },
+          {
+            fundType: "Capital (FY27)",
+            baseline: "$1,481,566",
+            ytd: "$604,571",
+            etc: "$763,194",
+            eac: "$1,367,765",
+            variance: "8%"
+          },
+          {
+            fundType: "TOTAL",
+            baseline: "$1,490,918",
+            ytd: "$612,433",
+            etc: "$764,684",
+            eac: "$1,377,117",
+            variance: "8%"
+          }
         ];
         const liveBudget = Array.isArray(pr.budget) ? pr.budget : [];
         defBudget.forEach((db, idx) => {
@@ -2790,7 +1600,10 @@ export const exportBenefitsPptx = async (req, res) => {
           let rowXml = progSlide3.substring(rowStart, rowEnd);
           ["fundType", "baseline", "ytd", "etc", "eac", "variance"].forEach((k) => {
             if (lb[k] && lb[k] !== db[k]) {
-              rowXml = rowXml.replace(`<a:t>${escapeXml(db[k])}</a:t>`, `<a:t>${escapeXml(lb[k])}</a:t>`);
+              rowXml = rowXml.replace(
+                `<a:t>${escapeXml(db[k])}</a:t>`,
+                `<a:t>${escapeXml(lb[k])}</a:t>`
+              );
             }
           });
           progSlide3 = progSlide3.substring(0, rowStart) + rowXml + progSlide3.substring(rowEnd);
