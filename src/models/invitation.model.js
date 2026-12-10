@@ -49,4 +49,5 @@ invitationSchema.index({ orgName: 1, role: 1 });
 invitationSchema.index({ email: 1, used: 1 });
 invitationSchema.index({ invitedBy: 1 });
 
-export default mongoose.model("Invitation", invitationSchema);
+const Invitation = mongoose.model("Invitation", invitationSchema);
+export default Invitation;

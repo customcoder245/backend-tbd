@@ -897,7 +897,7 @@ export const addProjectOrSite = async (req, res) => {
       }));
     }
 
-    // Clone standard org B1-B9 KPI template with clean initial values for new sites
+    // Clone standard org B1-B9 KPI template with clean initial values for new sites (preserving Survey vs Technical source)
     const templateScorecard = hydrateScorecardKpis(record.scorecard || []).map((drv) => ({
       ...drv,
       score: 0,
@@ -906,9 +906,16 @@ export const addProjectOrSite = async (req, res) => {
       kpis: (drv.kpis || []).map((k, idx) => ({
         kpiId: `${drv.driverId}-K${idx + 1}`,
         name: k.name,
+        description: k.description || "",
         category: k.category || "Technical",
+        source: k.source || (k.category === "Survey" ? "Survey Results" : "Technical M365 Audit"),
+        baseline: "n/a",
         actualValue: "Pending",
+        variance: "n/a",
         thresholdRule: k.thresholdRule || "",
+        finding: "",
+        mappingBasis: k.mappingBasis || "",
+        ragBasis: k.ragBasis || "",
         ragStatus: "Not Quantified"
       }))
     }));
@@ -1036,10 +1043,13 @@ export const exportBenefitsExcel = async (req, res) => {
       const targetProj = (data.projects || []).find((p) => !projectId || p.projectId === projectId);
       const targetSite = (targetProj?.sites || []).find((s) => !siteId || s.siteId === siteId);
       if (targetSite) {
+        const siteScorecard = targetSite.scorecard || data.scorecard;
         exportData = {
           ...data,
+          projectName: targetProj?.projectName || "Project 1 — Admin Group 1",
           businessUnit: targetSite.siteName || data.businessUnit,
-          scorecard: targetSite.scorecard || data.scorecard,
+          goLiveDate: targetSite.goLiveDate || data.goLiveDate,
+          scorecard: siteScorecard,
           ragSummary: targetSite.ragSummary || data.ragSummary,
           siteOverrideRag: targetSite.overrideRag || "Auto",
           siteOverrideReason: targetSite.overrideReason || ""
@@ -1090,7 +1100,34 @@ export const exportBenefitsPptx = async (req, res) => {
     if (!rawData) {
       return res.status(404).json({ message: "Benefits realization data not found" });
     }
-    const data = hydrateRecordWithRagAndProjects(rawData);
+    let data = hydrateRecordWithRagAndProjects(rawData);
+
+    // Support site-specific PPTX export when projectId/siteId are provided (keeping programSiteRagCounts program-wide)
+    const { projectId: reqProjId, siteId: reqSiteId } = req.query;
+    if (reqProjId || reqSiteId) {
+      const tProj = (data.projects || []).find((p) => !reqProjId || p.projectId === reqProjId);
+      const tSite = (tProj?.sites || []).find((s) => !reqSiteId || s.siteId === reqSiteId);
+      if (tSite) {
+        const siteSc = tSite.scorecard || data.scorecard;
+        const prios = ["Human Capacity", "Technology Utilization", "Campus Development"];
+        const sitePrioSummary = prios.map((prio) => {
+          const matched = siteSc.filter((d) => (d.strategicPriority || "Human Capacity") === prio);
+          const pRag = computeRagSummary(
+            matched.flatMap((d) => d.kpis || []),
+            "Auto"
+          );
+          return { priority: prio, driverIds: matched.map((d) => d.driverId), ...pRag };
+        });
+        data = {
+          ...data,
+          businessUnit: tSite.siteName || data.businessUnit,
+          scorecard: siteSc,
+          ragSummary: tSite.ragSummary || data.ragSummary,
+          priorityRagSummary: sitePrioSummary,
+          siteOverrideRag: tSite.overrideRag || "Auto"
+        };
+      }
+    }
 
     const overallScore = (Number(data.overallScore) || 3.9).toFixed(1);
     const targetScore = (Number(data.targetScore) || 5.0).toFixed(1);
@@ -1112,23 +1149,6 @@ export const exportBenefitsPptx = async (req, res) => {
       let progSlide1 = await progZip.file("ppt/slides/slide1.xml")?.async("string");
       if (progSlide1) {
         const pr = data.programRollup || {};
-        const drivers = Array.isArray(data.scorecard) ? data.scorecard : [];
-
-        // Compute live Strategic Priority roll-up metrics
-        const calcPriority = (name, defaultIds) => {
-          const matched = drivers.filter((d) => (d.strategicPriority || "").trim() === name);
-          const list =
-            matched.length > 0 ? matched : drivers.filter((d) => defaultIds.includes(d.driverId));
-          const count = list.length || 1;
-          const total = list.reduce((acc, d) => acc + (Number(d.score) || 0), 0);
-          const avg = total / count;
-          const pct = Math.round((avg / 5.0) * 100);
-          return { avg: avg.toFixed(1), pct, list };
-        };
-
-        const pHuman = calcPriority("Human Capacity", ["B1", "B4", "B6", "B8"]);
-        const pTech = calcPriority("Technology Utilization", ["B2", "B5", "B7"]);
-        const pCampus = calcPriority("Campus Development", ["B3", "B9"]);
 
         // Helper for exact single-run text replacement
         const replaceText = (orig, nextVal) => {

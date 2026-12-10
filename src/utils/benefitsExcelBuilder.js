@@ -66,8 +66,11 @@ export const buildSixTabBenefitsWorkbook = async (data) => {
   ws1.getCell("A1").alignment = { vertical: "middle", indent: 1 };
   ws1.getRow(1).height = 32;
 
+  const siteDisplayName = data.businessUnit || "Privacy & Records Management (PRM)";
+  const projDisplayName = data.projectName || "Project 1 — Admin Group 1";
+
   ws1.mergeCells("A2:F2");
-  ws1.getCell("A2").value = "Admin Group 1 — Privacy & Records Management (PRM)";
+  ws1.getCell("A2").value = `${projDisplayName} — ${siteDisplayName}`;
   ws1.getCell("A2").font = { name: "Segoe UI", size: 11, bold: true, color: { argb: "FFFFFF" } };
   ws1.getCell("A2").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "F57C00" } };
   ws1.getCell("A2").alignment = { vertical: "middle", indent: 1 };
@@ -75,7 +78,7 @@ export const buildSixTabBenefitsWorkbook = async (data) => {
 
   ws1.mergeCells("A3:F3");
   ws1.getCell("A3").value =
-    `Organization: ${data.orgName || "Langara College"}   |   Business Unit: ${data.businessUnit || "PRM"}   |   Active Gate: Checkpoint ${data.activeCheckpointNumber || 2}   |   Export Date: ${exportDateStr}`;
+    `Organization: ${data.orgName || "Langara College"}   |   Business Unit: ${siteDisplayName}   |   Active Gate: Checkpoint ${data.activeCheckpointNumber || 2}   |   Export Date: ${exportDateStr}`;
   ws1.getCell("A3").font = { name: "Segoe UI", size: 9.5, italic: true, color: { argb: "334155" } };
   ws1.getCell("A3").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF7ED" } };
   ws1.getCell("A3").alignment = { vertical: "middle", indent: 1 };
@@ -91,7 +94,7 @@ export const buildSixTabBenefitsWorkbook = async (data) => {
 
   ws1.mergeCells("A6:F6");
   ws1.getCell("A6").value =
-    "This tracker is the post-go-live benefits review of the Privacy & Records Management (PRM) SharePoint site. Each Technical M365 Audit KPI and Survey Question is tracked separately under its linked Benefit (B1–B9) with threshold-driven Green / Amber / Red status (no blended averages). Unquantified & N/A KPIs appear as Grey and are excluded from the Green %. Site Overall RAG: >=75% Green = Green, 50–74% = Amber, <50% = Red (with optional Benefits Owner override).";
+    `This tracker is the post-go-live benefits review of the ${siteDisplayName} SharePoint site. Each Technical M365 Audit KPI and Survey Question is tracked separately under its linked Benefit (B1–B9) with threshold-driven Green / Amber / Red status (no blended averages). Unquantified & N/A KPIs appear as Grey and are excluded from the Green %. Site Overall RAG: >=75% Green = Green, 50–74% = Amber, <50% = Red (with optional Benefits Owner override).`;
   ws1.getCell("A6").font = { name: "Segoe UI", size: 9.5, color: { argb: "1E293B" } };
   ws1.getCell("A6").alignment = { vertical: "middle", wrapText: true, indent: 1 };
   ws1.getRow(6).height = 46;
@@ -187,7 +190,14 @@ export const buildSixTabBenefitsWorkbook = async (data) => {
       data.siteOverrideRag || "Auto (>=75% Green Rule)"
     ],
     ["Go-Live", data.goLiveDate || "June 2, 2026", "Compliance", "BC FIPPA Baseline Enforced"],
-    ["Enablement", "100% Staff Trained (2/2 PRM)", "Report Export Date", exportDateStr]
+    [
+      "Enablement",
+      /PRM|Privacy/i.test(siteDisplayName)
+        ? "100% Staff Trained (2/2 PRM)"
+        : "Pending Site Enablement Review",
+      "Report Export Date",
+      exportDateStr
+    ]
   ];
   snapRows.forEach((sr, i) => {
     const rNum = 16 + i;
@@ -314,10 +324,20 @@ export const buildSixTabBenefitsWorkbook = async (data) => {
 
   (data.governanceConfig?.thresholds || []).forEach((t, idx) => {
     const r = ws1.getRow(secStart + 2 + idx);
-    const valStr = String(t.currentValue || "");
-    const isRed = valStr.toUpperCase().includes("RED") || valStr.startsWith("0% Labelled");
+    const isOldDriverAvg = /Driver Performance/i.test(t.title || "");
+    const title = isOldDriverAvg ? "Site Overall RAG (% KPIs Green)" : t.title;
+    const greenCond = isOldDriverAvg ? ">= 75% KPIs Green" : t.greenCondition;
+    const amberCond = isOldDriverAvg ? "50% - 74% KPIs Green" : t.amberCondition;
+    const redCond = isOldDriverAvg ? "< 50% KPIs Green" : t.redCondition;
+    const valStr = isOldDriverAvg
+      ? `${ragSummary.greenPct}% Green (${ragSummary.effectiveRag})`
+      : String(t.currentValue || "");
+    const isRed =
+      /\bRED\b/i.test(valStr) ||
+      valStr.startsWith("0% Labelled") ||
+      (isOldDriverAvg && ragSummary.effectiveRag === "Red");
     const verifyStatus = isRed ? "Remediation Required (Priority 1)" : "Benchmark Satisfied";
-    r.values = [t.title, t.greenCondition, t.amberCondition, t.redCondition, valStr, verifyStatus];
+    r.values = [title, greenCond, amberCond, redCond, valStr, verifyStatus];
     r.height = 22;
     r.eachCell((c, ci) => {
       c.font = {
@@ -589,7 +609,20 @@ export const buildSixTabBenefitsWorkbook = async (data) => {
     applyBorder(c);
   });
 
-  (data.priorityRagSummary || []).forEach((pr, idx) => {
+  // Compute Strategic Priority KPI-level RAG roll-up directly from the active site's drivers
+  const priorityOrder = ["Human Capacity", "Technology Utilization", "Campus Development"];
+  const sitePriorityRollup = priorityOrder.map((prio) => {
+    const matched = drivers.filter((d) => (d.strategicPriority || "Human Capacity") === prio);
+    const prioKpis = matched.flatMap((d) => d.kpis || []);
+    const pRag = computeRagSummary(prioKpis, "Auto");
+    return {
+      priority: prio,
+      driverIds: matched.map((d) => d.driverId),
+      ...pRag
+    };
+  });
+
+  sitePriorityRollup.forEach((pr, idx) => {
     const r = ws3.getRow(6 + idx);
     r.values = [
       pr.priority,
@@ -644,7 +677,10 @@ export const buildSixTabBenefitsWorkbook = async (data) => {
   });
 
   const order = ["B1", "B4", "B6", "B8", "B2", "B5", "B7", "B3", "B9"];
-  const ordered = order.map((id) => drivers.find((d) => d.driverId === id)).filter(Boolean);
+  const ordered = [
+    ...order.map((id) => drivers.find((d) => d.driverId === id)).filter(Boolean),
+    ...drivers.filter((d) => !order.includes(d.driverId))
+  ];
   ordered.forEach((d, idx) => {
     const drvRag = computeRagSummary(d.kpis || [], "Auto");
     const r = ws3.getRow(12 + idx);
