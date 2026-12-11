@@ -147,7 +147,7 @@ export const updateActiveCheckpoint = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `Active checkpoint updated to Checkpoint ${targetCheckpoint}`,
-      data: record
+      data: hydrateRecordWithRagAndProjects(record)
     });
   } catch (error) {
     console.error("[BENEFITS CHECKPOINT UPDATE ERROR]", error);
@@ -243,7 +243,7 @@ export const updateScorecardDriver = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `Scorecard driver ${driverId} updated successfully`,
-      data: record
+      data: hydrateRecordWithRagAndProjects(record)
     });
   } catch (error) {
     console.error("[BENEFITS SCORECARD UPDATE ERROR]", error);
@@ -307,7 +307,7 @@ export const updateNeedsAttention = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: `Needs attention item ${id} updated`,
-      data: record
+      data: hydrateRecordWithRagAndProjects(record)
     });
   } catch (error) {
     console.error("[BENEFITS NEEDS ATTENTION UPDATE ERROR]", error);
@@ -418,7 +418,7 @@ export const updateGovernanceConfig = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Governance configuration, thresholds, and Benefits Map updated successfully.",
-      data: record
+      data: hydrateRecordWithRagAndProjects(record)
     });
   } catch (error) {
     console.error("[BENEFITS GOVERNANCE CONFIG UPDATE ERROR]", error);
@@ -470,7 +470,7 @@ export const updateOutcomes = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Outcomes & Staff Training metrics updated successfully.",
-      data: record
+      data: hydrateRecordWithRagAndProjects(record)
     });
   } catch (error) {
     console.error("[BENEFITS OUTCOMES UPDATE ERROR]", error);
@@ -509,6 +509,29 @@ export const updateCheckpointsTracker = async (req, res) => {
         .json({ success: false, message: `Record for '${orgTarget}' not found.` });
     }
 
+    // Enforce chronological order: Checkpoint 1 <= Checkpoint 2 <= ... <= Checkpoint 5
+    const sortedCps = [...checkpoints].sort(
+      (a, b) => Number(a.checkpointNumber) - Number(b.checkpointNumber)
+    );
+    let prevValidDate = null;
+    let prevCpLabel = "";
+    for (const cp of sortedCps) {
+      if (cp.dueDate) {
+        const raw = String(cp.dueDate).split("T")[0];
+        const d = new Date(`${raw}T12:00:00Z`);
+        if (!Number.isNaN(d.getTime())) {
+          if (prevValidDate && d.getTime() < prevValidDate.getTime()) {
+            return res.status(400).json({
+              success: false,
+              message: `Checkpoint ${cp.checkpointNumber} (${cp.name || ""}) date cannot be earlier than ${prevCpLabel}. Checkpoints must follow chronological order (CP1 → CP2 → CP3 → CP4 → CP5).`
+            });
+          }
+          prevValidDate = d;
+          prevCpLabel = `Checkpoint ${cp.checkpointNumber}`;
+        }
+      }
+    }
+
     record.checkpoints = checkpoints.map((cp) => ({
       checkpointNumber: Number(cp.checkpointNumber),
       name: cp.name,
@@ -527,7 +550,7 @@ export const updateCheckpointsTracker = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Benefits Checkpoint Tracker & 2-day alert schedule saved.",
-      data: record
+      data: hydrateRecordWithRagAndProjects(record)
     });
   } catch (error) {
     console.error("[CHECKPOINTS TRACKER UPDATE ERROR]", error);
@@ -591,7 +614,7 @@ export const updateSurveyQuestions = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Change Management survey questions & results updated successfully.",
-      data: record
+      data: hydrateRecordWithRagAndProjects(record)
     });
   } catch (error) {
     console.error("[SURVEYS UPDATE ERROR]", error);
